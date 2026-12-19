@@ -4,9 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import {
+  deriveReceptionistTemplate,
   formatAjvErrors,
+  validateBusinessDescriptionFile,
   validateBusinessSchema,
   validateEventSchema,
+  validatePhoneReportSchema,
+  validatePhoneTemplateFile,
   validateReceptionistTemplate,
 } from './schemas.js';
 
@@ -63,13 +67,56 @@ if (!validateEventSchema(sampleEvent)) {
 }
 console.log('PASS: event.schema.json validated');
 
-for (const yamlFile of [
-  path.join(specsDir, 'instantiation.openapi.yaml'),
-  path.join(root, 'communication-assistant.openapi.yaml'),
+for (const yamlSpec of [
+  { filePath: path.join(specsDir, 'instantiation.openapi.yaml'), expectedVersion: '3.1.0' },
+  { filePath: path.join(specsDir, 'phone.openapi.yaml'), expectedVersion: '3.2.0' },
+  { filePath: path.join(root, 'communication-assistant.openapi.yaml'), expectedVersion: '3.2.0' },
 ]) {
-  const doc = yaml.load(fs.readFileSync(yamlFile, 'utf8')) as { openapi?: string; paths?: Record<string, unknown> };
-  if (!doc || doc.openapi !== '3.1.0' || !doc.paths) {
-    throw new Error(`Invalid OpenAPI 3.1 file: ${yamlFile}`);
+  const doc = yaml.load(fs.readFileSync(yamlSpec.filePath, 'utf8')) as {
+    openapi?: string;
+    paths?: Record<string, unknown>;
+  };
+  if (!doc || doc.openapi !== yamlSpec.expectedVersion || !doc.paths) {
+    throw new Error(`Invalid OpenAPI ${yamlSpec.expectedVersion} file: ${yamlSpec.filePath}`);
   }
-  console.log(`PASS: ${path.basename(yamlFile)} parsed (OpenAPI ${doc.openapi}, ${Object.keys(doc.paths).length} paths)`);
+  console.log(
+    `PASS: ${path.basename(yamlSpec.filePath)} parsed (OpenAPI ${doc.openapi}, ${Object.keys(doc.paths).length} paths)`,
+  );
 }
+
+for (const customerName of ['marigold-tailors', 'cedar-lane-bookkeeping']) {
+  const custBusiness = validateBusinessDescriptionFile(
+    readJson(path.join(specsDir, `${customerName}.business.json`)),
+  );
+  console.log(`PASS: ${customerName}.business.json passes business.schema.json`);
+
+  const custTemplate = validatePhoneTemplateFile(
+    readJson(path.join(specsDir, `${customerName}.phone-template.json`)),
+    custBusiness,
+  );
+  console.log(`PASS: ${customerName}.phone-template.json passes phone-template.schema.json`);
+
+  if (custTemplate.knowledge.length !== custBusiness.facts.length) {
+    throw new Error(`${customerName} template knowledge length does not match business facts length.`);
+  }
+  for (let i = 0; i < custBusiness.facts.length; i += 1) {
+    if (
+      custTemplate.knowledge[i].title !== custBusiness.facts[i].title ||
+      custTemplate.knowledge[i].text !== custBusiness.facts[i].text
+    ) {
+      throw new Error(`${customerName} knowledge item ${i} does not match business fact word-for-word.`);
+    }
+  }
+  console.log(`PASS: All ${custBusiness.facts.length} ${customerName} knowledge items match business facts word-for-word`);
+
+  const derived = deriveReceptionistTemplate(custTemplate);
+  validateReceptionistTemplate(derived);
+  console.log(`PASS: ${customerName}.phone-template.json derives a valid Receptionist Template`);
+}
+
+const reportExample = readJson(path.join(specsDir, 'phone-report.example.json'));
+if (!validatePhoneReportSchema(reportExample)) {
+  console.error('phone-report.example.json failed schema:', formatAjvErrors(validatePhoneReportSchema.errors));
+  process.exit(1);
+}
+console.log('PASS: phone-report.example.json passes phone-report.schema.json');

@@ -11,10 +11,34 @@ import type { GatewayClient } from './gateway-client.js';
 import { extractOwnerGuidFromBearer } from './gateway-app.js';
 import { receptionistTemplateSchema, validateReceptionistTemplate } from './schemas.js';
 import { AppProblemError, assertNoSecrets } from './security.js';
-import type { CommunicationAssistantService } from './service.js';
+import type { CallerContext, CommunicationAssistantService } from './service.js';
 import type { KnowledgeItem, ReceptionistTemplate } from './types.js';
 
-export type AuthResolver = (authHeader: string | undefined) => Promise<{ ownerGuid: string; bearerToken: string }>;
+export interface AuthIdentity extends CallerContext {
+  email?: string;
+}
+
+export type AuthResolver = (authHeader: string | undefined) => Promise<AuthIdentity>;
+
+function hasOperatorClaim(jwtToken: string): boolean {
+  const parts = jwtToken.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      role?: string;
+      email?: string;
+      app_metadata?: { role?: string };
+      user_metadata?: { role?: string };
+    };
+    return (
+      payload.app_metadata?.role === 'operator' ||
+      payload.user_metadata?.role === 'operator' ||
+      payload.role === 'operator'
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function createSupabaseAuthResolver(config: AppConfig): AuthResolver {
   const supabase =
@@ -38,10 +62,19 @@ export function createSupabaseAuthResolver(config: AppConfig): AuthResolver {
       if (error || !data.user) {
         throw new AppProblemError('not-signed-in', 'The sign-in token is invalid or expired.', 401);
       }
-      return { ownerGuid: data.user.id.toLowerCase(), bearerToken: token };
+      const userGuid = data.user.id.toLowerCase();
+      const email = (data.user.email ?? '').toLowerCase();
+      const isOperator =
+        config.operatorUserIds.includes(userGuid) ||
+        (Boolean(email) && config.operatorEmails.includes(email)) ||
+        data.user.app_metadata?.role === 'operator' ||
+        data.user.user_metadata?.role === 'operator';
+      return { userGuid, bearerToken: token, isOperator, email };
     }
 
-    return { ownerGuid: extractOwnerGuidFromBearer(authHeader), bearerToken: token };
+    const userGuid = extractOwnerGuidFromBearer(authHeader);
+    const isOperator = config.operatorUserIds.includes(userGuid) || hasOperatorClaim(token);
+    return { userGuid, bearerToken: token, isOperator };
   };
 }
 
@@ -67,7 +100,7 @@ export function createApp(deps: {
     }),
   );
 
-  const requireOwner = async (req: Request): Promise<{ ownerGuid: string; bearerToken: string }> => {
+  const requireCaller = async (req: Request): Promise<AuthIdentity> => {
     return resolveAuth(req.header('authorization'));
   };
 
@@ -90,10 +123,161 @@ export function createApp(deps: {
     });
   });
 
-  // 1. connect_telnyx
+  app.get('/v1/me', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      res.json({
+        user_guid: caller.userGuid,
+        email: caller.email ?? null,
+        is_operator: caller.isOperator,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ===========================================================================
+  // SOW 00/14/01: The Phone and Chatter (/tools/phone/*)
+  // ===========================================================================
+
+  // 1. connect_account
+  app.put('/tools/phone/account', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const record = await deps.service.connectAccount(caller.userGuid, req.body);
+      res.json(record);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 2. list_accounts
+  app.get('/tools/phone/accounts', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const result = await deps.service.listAccounts(caller);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 3. set_up_phone
+  app.post('/tools/phone/phones', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const result = await deps.service.setUpPhone({
+        caller,
+        idempotencyKey: req.header('idempotency-key'),
+        body: req.body,
+      });
+      res.status(result.status).json(result.body);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 4. list_phones
+  app.get('/tools/phone/phones', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const result = await deps.service.listPhones(caller);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 5. get_phone
+  app.get('/tools/phone/phones/:phone_guid', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const phone = await deps.service.getPhone(caller, String(req.params.phone_guid ?? ''));
+      res.json(phone);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 6. get_phone_report
+  app.get('/tools/phone/phones/:phone_guid/report', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const report = await deps.service.getPhoneReport(caller, String(req.params.phone_guid ?? ''));
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 7. remove_phone
+  app.post('/tools/phone/phones/:phone_guid/removal', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const phone = await deps.service.removePhone(caller, String(req.params.phone_guid ?? ''));
+      res.json(phone);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 8. read_whatsapp_code
+  app.get('/tools/phone/phones/:phone_guid/whatsapp-code', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const code = await deps.service.readWhatsAppCode(caller, String(req.params.phone_guid ?? ''));
+      res.json(code);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 9. switch_chatter_on
+  app.post('/tools/phone/phones/:phone_guid/chatter', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const phone = await deps.service.switchChatterOn(caller, String(req.params.phone_guid ?? ''));
+      res.json(phone);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 10. switch_chatter_off
+  app.post('/tools/phone/phones/:phone_guid/chatter/off', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const phone = await deps.service.switchChatterOff(caller, String(req.params.phone_guid ?? ''));
+      res.json(phone);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 11. receive_message_event (Telnyx webhook, verified by Ed25519 signature)
+  app.post('/tools/phone/message-events', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rawBody = (req as RequestWithRaw).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+      const ack = await deps.service.receiveMessageEvent({
+        rawBody,
+        signature: req.header('telnyx-signature-ed25519'),
+        timestamp: req.header('telnyx-timestamp'),
+        body: req.body,
+      });
+      res.json(ack);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ===========================================================================
+  // SOW 00-04 Operations (/v1/*)
+  // ===========================================================================
+
+  // Legacy connect_telnyx (preserved for SOW 00-04 Lotus AI Works front desk compatibility)
   app.post('/v1/telnyx/connect', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const body = req.body as { telnyx_api_key?: string; telnyx_public_key?: string; phone_number?: string };
       const status = await deps.service.connectTelnyx(ownerGuid, {
         telnyx_api_key: String(body?.telnyx_api_key ?? ''),
@@ -106,10 +290,9 @@ export function createApp(deps: {
     }
   });
 
-  // Test callers helper endpoints for owner setup
   app.get('/v1/test-callers', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const callers = await deps.service.listTestCallers(ownerGuid);
       res.json({ test_callers: callers });
     } catch (err) {
@@ -119,7 +302,7 @@ export function createApp(deps: {
 
   app.post('/v1/test-callers', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const body = req.body as { label?: string; phone_number?: string; agreed_in_writing?: boolean };
       const created = await deps.service.addTestCaller(ownerGuid, {
         label: String(body?.label ?? ''),
@@ -132,10 +315,9 @@ export function createApp(deps: {
     }
   });
 
-  // Convenience endpoint to validate & register a Template via the Gateway with caller's token
   app.post('/v1/templates/register', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { bearerToken } = await requireOwner(req);
+      const { bearerToken } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key') || uuidv7();
       const body = req.body as { template?: unknown; name?: string; source_uri?: string | null };
       const tplInput = body?.template ?? req.body;
@@ -155,10 +337,9 @@ export function createApp(deps: {
     }
   });
 
-  // 2. create_receptionist
   app.post('/v1/receptionists', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid, bearerToken } = await requireOwner(req);
+      const { userGuid: ownerGuid, bearerToken } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key');
       if (!idempotencyKey) {
         throw new AppProblemError('invalid-request', 'Idempotency-Key header is required.', 400);
@@ -179,7 +360,7 @@ export function createApp(deps: {
 
   app.get('/v1/receptionists', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const receptionists = await deps.service.listReceptionists(ownerGuid);
       res.json({ receptionists });
     } catch (err) {
@@ -187,10 +368,9 @@ export function createApp(deps: {
     }
   });
 
-  // 3. get_receptionist
   app.get('/v1/receptionists/:instance_guid', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const rec = await deps.service.getReceptionist(ownerGuid, String(req.params.instance_guid ?? ''));
       res.json(rec);
     } catch (err) {
@@ -198,10 +378,9 @@ export function createApp(deps: {
     }
   });
 
-  // 4. propose_change
   app.post('/v1/receptionists/:instance_guid/changes', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key') || uuidv7();
       const body = req.body as {
         field?: 'greeting' | 'knowledge';
@@ -226,7 +405,7 @@ export function createApp(deps: {
 
   app.get('/v1/changes', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const instanceGuid = typeof req.query.instance_guid === 'string' ? req.query.instance_guid : undefined;
       const changes = await deps.service.listChanges(ownerGuid, instanceGuid);
       res.json({ changes });
@@ -235,10 +414,9 @@ export function createApp(deps: {
     }
   });
 
-  // 5. approve_change (owner-only action)
   app.post('/v1/changes/:change_guid/approve', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid, bearerToken } = await requireOwner(req);
+      const { userGuid: ownerGuid, bearerToken } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key') || uuidv7();
       const result = await deps.service.approveChange({
         ownerGuid,
@@ -252,10 +430,9 @@ export function createApp(deps: {
     }
   });
 
-  // 6. reject_change (owner-only action)
   app.post('/v1/changes/:change_guid/reject', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const result = await deps.service.rejectChange(ownerGuid, String(req.params.change_guid ?? ''));
       res.json(result);
     } catch (err) {
@@ -263,10 +440,9 @@ export function createApp(deps: {
     }
   });
 
-  // 7. request_outbound_call
   app.post('/v1/receptionists/:instance_guid/outbound-calls', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key') || uuidv7();
       const body = req.body as { test_caller_id?: string; reason?: string };
       const result = await deps.service.requestOutboundCall({
@@ -284,7 +460,7 @@ export function createApp(deps: {
 
   app.get('/v1/outbound-calls', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const instanceGuid = typeof req.query.instance_guid === 'string' ? req.query.instance_guid : undefined;
       const requests = await deps.service.listOutboundRequests(ownerGuid, instanceGuid);
       res.json({ requests });
@@ -293,10 +469,9 @@ export function createApp(deps: {
     }
   });
 
-  // 8. approve_outbound_call (owner-only action)
   app.post('/v1/outbound-calls/:request_guid/approve', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const idempotencyKey = req.header('idempotency-key') || uuidv7();
       const result = await deps.service.approveOutboundCall({
         ownerGuid,
@@ -309,10 +484,9 @@ export function createApp(deps: {
     }
   });
 
-  // 9. list_calls
   app.get('/v1/calls', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const instanceGuid = typeof req.query.instance_guid === 'string' ? req.query.instance_guid : undefined;
       const limit = req.query.limit ? Math.min(100, Math.max(1, Number(req.query.limit))) : 50;
       const offset = req.query.offset ? Math.max(0, Number(req.query.offset)) : 0;
@@ -323,10 +497,9 @@ export function createApp(deps: {
     }
   });
 
-  // 10. get_call
   app.get('/v1/calls/:call_guid', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid } = await requireOwner(req);
+      const { userGuid: ownerGuid } = await requireCaller(req);
       const call = await deps.service.getCall(ownerGuid, String(req.params.call_guid ?? ''));
       res.json(call);
     } catch (err) {
@@ -334,7 +507,6 @@ export function createApp(deps: {
     }
   });
 
-  // 11. receive_call_event (Telnyx webhook)
   app.post('/v1/webhooks/telnyx/calls', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const rawBody = (req as RequestWithRaw).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
@@ -350,7 +522,6 @@ export function createApp(deps: {
     }
   });
 
-  // 12. book_consultation (in-call receptionist tool)
   app.post('/v1/tools/book-consultation', async (req: Request, res: Response, next: NextFunction) => {
     try {
       requireToolAuth(req);
@@ -383,7 +554,6 @@ export function createApp(deps: {
     }
   });
 
-  // 13. transfer_call (in-call receptionist tool)
   app.post('/v1/tools/transfer-call', async (req: Request, res: Response, next: NextFunction) => {
     try {
       requireToolAuth(req);
@@ -409,10 +579,9 @@ export function createApp(deps: {
     }
   });
 
-  // Workshop chat endpoint (assistant-ui -> LiteLLM standard)
   app.post('/api/chat', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { ownerGuid, bearerToken } = await requireOwner(req);
+      const { userGuid: ownerGuid, bearerToken } = await requireCaller(req);
       const body = req.body as { messages?: ChatMessage[] };
       if (!Array.isArray(body?.messages)) {
         throw new AppProblemError('invalid-request', 'messages array is required.', 400);
@@ -432,12 +601,11 @@ export function createApp(deps: {
     }
   });
 
-  // Serve built Workshop UI if present
   const webDist = path.resolve(process.cwd(), 'web', 'dist');
   if (fs.existsSync(webDist)) {
     app.use(express.static(webDist));
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/v1/') || req.path.startsWith('/api/')) {
+      if (req.path.startsWith('/v1/') || req.path.startsWith('/api/') || req.path.startsWith('/tools/')) {
         next();
         return;
       }
@@ -453,7 +621,6 @@ export function createApp(deps: {
     const errObj = err as Error & { cause?: unknown };
     const message = errObj?.message ?? 'Internal server error.';
     const causeMsg = errObj?.cause instanceof Error ? ` (${errObj.cause.message})` : '';
-    // Never leak internal credentials in error logs
     console.error('Unhandled error:', `${message}${causeMsg}`.replace(/\bKEY[0-9A-Za-z_-]{16,}\b/g, '<REDACTED>'));
     res.status(500).type('application/problem+json').json({
       type: 'internal',

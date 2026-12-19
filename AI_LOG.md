@@ -1,4 +1,4 @@
-# AI_LOG.md — SOW 00-04: Communication Assistant
+# AI_LOG.md — SOW 00-04 + SOW 00/14/01: Communication Assistant, The Phone & Chatter
 
 Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
 
@@ -25,3 +25,17 @@ This log records AI-assisted design, implementation, and verification steps as t
 - **Voice Turn Latency Fine-Tuning (`src/telnyx.ts`)**: Lowered `interruption_settings.start_speaking_plan.wait_seconds` from `1.3` to `0.75` to eliminate sluggish turn-taking pauses observed during the live demo while still avoiding the `0.4` cutoff default, and updated booking instructions so name acknowledgments immediately include the next question in the same turn.
 - **Telnyx Turn Endpointing, STT & Two-Week Calnode Slot Availability (`src/telnyx.ts`, `src/service.ts`)**: Switched Telnyx STT to `deepgram/nova-3` and configured `start_speaking_plan` (`wait_seconds: 1.0` with `transcription_endpointing_plan`: `on_punctuation_seconds: 0.35`, `on_no_punctuation_seconds: 1.4`, `on_number_seconds: 0.8`) to prevent mid-sentence cutoffs; updated `fetchNextOpenSlotsText` to check open Calnode slots across the current week and next week (and prioritize open slots on the caller's requested date first).
 - **Copied Proven Telnyx Voice/STT/Turn Settings (`src/telnyx.ts`)**: Matched the proven `assistant-6cbc639c` (`Apex-AI-Receptionist`) voice, STT, and interruption profile (`deepgram/flux` with `eot_threshold: 0.8`, `eager_eot_threshold: 0.8`, `eot_timeout_ms: 5000`; `Telnyx.Ultra` voice at `voice_speed: 0.85` with `expressive_mode: true`; `wait_seconds: 0.1`, `interrupt_prediction_threshold: 0.55`, `noise_suppression: "disabled"`, `user_idle_timeout_secs: 30`, `user_idle_reply_secs: 10`), while preserving `recording_settings.enabled: false` and SOW 00-04 tools/rules.
+
+## 2026-12-19 — SOW 00/14/01: The Phone and Chatter
+- **Spec Preservation & Validation (`specs/`, `src/schemas.ts`, `src/validate-specs.ts`)**:
+  - Preserved all 11 SOW 5 contract/sample files verbatim under `specs/` and `NOTICE.txt` at repository root.
+  - Pre-checked Telnyx account APIs (`balance`, `public_key`, `available_phone_numbers`, `/v2/ai/assistants`, `/v2/ai/conversations` + `/chat`, `/v2/messaging_profiles`, `/v2/whatsapp/phone_numbers`) and Calnode `/v1/event-types` endpoints on EC2; documented empty `415` inventory (`code: 10031`) and `best_effort=true` fallback (`628` SF/Marin overlay) in `HttpTelnyxClient.orderLocalNumber` while keeping `specs/marigold-tailors.phone-template.json` unchanged.
+- **OpenAPI 3.2.0 Upgrade (`communication-assistant.openapi.yaml`)**:
+  - Upgraded specification to OpenAPI `3.2.0`, merged all 11 `/tools/phone/*` operations from `specs/phone.openapi.yaml`, replaced `connect_telnyx` with `connect_account`, and updated `approve_change`, `receive_call_event`, `book_consultation`, and `transfer_call` contracts.
+- **Database & Multi-Customer Backend (`db/schema.sql`, `src/`)**:
+  - Added SOW 5 tables (`phone_accounts`, `phones`, `whatsapp_codes`, `chatter_sessions`, `chatter_daily_counts`, `processed_message_events`) and `receptionists.phone_guid`.
+  - Implemented `connect_account`, `list_accounts`, resumable 9-step idempotent `set_up_phone`, `list_phones`, `get_phone`, live `get_phone_report`, `remove_phone`, customer-only 10-minute `read_whatsapp_code`, `switch_chatter_on`, `switch_chatter_off`, Ed25519-verified `receive_message_event` (SMS OTP + WhatsApp Q&A with opening-once, `text_only`, no booking/transfer, timezone daily limit, deduplication), `HttpCalnodeClient` + `n8n/calnode_event.workflow.json`, `approve_change` Phone/Calnode sync, and SOW 00-04 front-desk preservation + removed-Phone refusal.
+- **Operator CLI, Web UI, Deploy & Docs (`src/cli/phone.ts`, `web/src/App.tsx`, `deploy/Caddyfile.sow5.snippet`, `GUIDE.md`, `tests/sow5.test.ts`)**:
+  - Built `npm run phone -- customers | set-up | report | remove | chatter-on | chatter-off`.
+  - Added Customer account connection form, WhatsApp Embedded Signup walkthrough + customer-only 2FA code viewer, and Operator Phone/Report/Chatter controls to `web/src/App.tsx`.
+  - Added `tests/sow5.test.ts` covering lifecycle, half-way resume idempotency, OTP expiry/access rules, Chatter behavior/limits/dedupe, removal + secret erasure vs never-ran secret retention, SOW 4 coexistence, and A34 adversarial checks.

@@ -1,13 +1,20 @@
 // Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
 
 import { v7 as uuidv7 } from 'uuid';
+import { HttpCalnodeClient, type CalnodeClient } from './calnode.js';
 import type { AppConfig } from './config.js';
 import type { Store } from './db.js';
 import { buildEvent, type EventSink } from './events.js';
 import type { GatewayClient } from './gateway-client.js';
 import {
+  deriveReceptionistTemplate,
   greetingDisclosesAi,
+  phoneTemplateSchema,
   receptionistTemplateSchema,
+  validateBusinessDescriptionFile,
+  validateConnectAccountBody,
+  validatePhoneReportSchema,
+  validatePhoneTemplateFile,
   validateReceptionistTemplate,
 } from './schemas.js';
 import {
@@ -16,23 +23,55 @@ import {
   assertNoSecrets,
   decryptSecret,
   encryptSecret,
+  extractWhatsAppVerificationCode,
+  hashCanonicalJson,
+  hashSenderPhone,
   normalizePhoneNumber,
   verifyTelnyxSignature,
 } from './security.js';
 import type { TelnyxClient } from './telnyx.js';
 import type {
+  AccountRecord,
+  AccountSummary,
+  BusinessDescription,
   CallRecord,
   ChangeRecord,
   KnowledgeItem,
   OutboundCallRequestRecord,
+  PhoneRecord,
+  PhoneReport,
+  PhoneReportStep,
+  PhoneSetupStep,
+  PhoneTemplate,
   ReceptionistRecord,
   ReceptionistTemplate,
+  StoredPhoneAccount,
+  StoredPhoneRecord,
   StoredReceptionist,
   TestCallerRecord,
+  WhatsAppCode,
 } from './types.js';
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const UNLISTED_OR_LIMIT_SENTENCE = 'This line is currently being tested and cannot take your call right now. Goodbye.';
+
+const SETUP_STEPS: PhoneSetupStep[] = [
+  'check',
+  'store-business',
+  'register-template',
+  'order-number',
+  'create-receptionist',
+  'assign-number',
+  'make-event',
+  'register-phone',
+  'finish',
+];
+
+export interface CallerContext {
+  userGuid: string;
+  bearerToken: string;
+  isOperator: boolean;
+}
 
 export function toPublicReceptionist(rec: StoredReceptionist): ReceptionistRecord {
   return {
@@ -49,9 +88,29 @@ export function toPublicReceptionist(rec: StoredReceptionist): ReceptionistRecor
   };
 }
 
+export function toPublicPhoneRecord(rec: StoredPhoneRecord, showNumber = true): PhoneRecord {
+  return {
+    phone_guid: rec.phone_guid,
+    customer_guid: rec.customer_guid,
+    name: rec.name,
+    status: rec.status,
+    step: rec.step,
+    number: showNumber ? rec.number : null,
+    chatter: rec.chatter,
+    template_guid: rec.template_guid,
+    receptionist_guid: rec.receptionist_guid,
+    instance_guid: rec.instance_guid,
+    made_at: rec.made_at,
+    removed_at: rec.removed_at,
+    failure: rec.failure,
+  };
+}
+
 export class CommunicationAssistantService {
   private readonly activeMinuteTimers = new Map<string, NodeJS.Timeout>();
   private readonly inFlightApprovals = new Set<string>();
+  private readonly activeSetupTasks = new Map<string, Promise<void>>();
+  private readonly calnode: CalnodeClient;
 
   constructor(
     private readonly config: AppConfig,
@@ -59,13 +118,30 @@ export class CommunicationAssistantService {
     private readonly gateway: GatewayClient,
     private readonly telnyx: TelnyxClient,
     private readonly events: EventSink,
-  ) {}
+    calnode?: CalnodeClient,
+  ) {
+    this.calnode =
+      calnode ??
+      new HttpCalnodeClient(
+        config.calnodeUrl,
+        config.calnodeApiKey,
+        config.n8nCalendarWebhookUrl,
+        config.n8nWebhookSecret,
+      );
+  }
 
   clearAllTimers(): void {
     for (const timer of this.activeMinuteTimers.values()) {
       clearTimeout(timer);
     }
     this.activeMinuteTimers.clear();
+  }
+
+  async waitForPhoneSetup(phoneGuid: string): Promise<void> {
+    const task = this.activeSetupTasks.get(phoneGuid);
+    if (task) {
+      await task;
+    }
   }
 
   private assertGuid(value: string, fieldName: string): void {
@@ -90,6 +166,1187 @@ export class CommunicationAssistantService {
     const result = await fn();
     await this.store.saveIdempotent(ownerGuid, operation, idempotencyKey, result.status, result.body);
     return { status: result.status, body: result.body, replayed: false };
+  }
+
+  // ===========================================================================
+  // SOW 00/14/01: The Phone and Chatter Operations
+  // ===========================================================================
+
+  async connectAccount(customerGuid: string, rawBody: unknown): Promise<AccountRecord> {
+    const parsed = validateConnectAccountBody(rawBody);
+    const apiKey = parsed.api_key.trim();
+
+    let keyCheck: { valid: boolean; publicKey: string | null };
+    try {
+      keyCheck = await this.telnyx.verifyAccountKey(apiKey);
+    } catch {
+      keyCheck = { valid: false, publicKey: null };
+    }
+
+    if (!keyCheck.valid) {
+      await this.events.emit(
+        buildEvent({
+          name: 'account.connected',
+          outcome: 'refused',
+          actor_guid: customerGuid,
+          data: {},
+        }),
+      );
+      throw new AppProblemError('key-refused', 'Telnyx did not accept the API key. Nothing was stored.', 422);
+    }
+
+    const peopleMap: Record<string, string> = {};
+    const peopleIds: string[] = [];
+    for (const person of parsed.people) {
+      peopleMap[person.id] = normalizePhoneNumber(person.telephone);
+      peopleIds.push(person.id);
+    }
+    const testCallers = parsed.test_callers.map((t) => normalizePhoneNumber(t));
+    const now = new Date().toISOString();
+
+    await this.store.upsertPhoneAccount({
+      customer_guid: customerGuid,
+      encrypted_api_key: encryptSecret(apiKey, this.config.secretEncryptionKey),
+      encrypted_public_key: keyCheck.publicKey
+        ? encryptSecret(keyCheck.publicKey, this.config.secretEncryptionKey)
+        : null,
+      encrypted_people_json: encryptSecret(JSON.stringify(peopleMap), this.config.secretEncryptionKey),
+      encrypted_test_callers_json: encryptSecret(JSON.stringify(testCallers), this.config.secretEncryptionKey),
+      people_ids: peopleIds,
+      test_callers_count: testCallers.length,
+      key_held: true,
+      connected_at: now,
+      updated_at: now,
+    });
+
+    await this.events.emit(
+      buildEvent({
+        name: 'account.connected',
+        outcome: 'ok',
+        actor_guid: customerGuid,
+        data: {},
+      }),
+    );
+
+    return {
+      customer_guid: customerGuid,
+      connected: true,
+      connected_at: now,
+      people: peopleIds,
+      test_callers: testCallers.length,
+    };
+  }
+
+  async listAccounts(caller: CallerContext): Promise<{ accounts: AccountSummary[] }> {
+    if (!caller.isOperator) {
+      throw new AppProblemError('not-allowed', 'Only an operator may list connected accounts.', 403);
+    }
+    const connected = await this.store.listConnectedPhoneAccounts();
+    const summaries: AccountSummary[] = [];
+    for (const acct of connected) {
+      const activePhone = await this.store.findActivePhoneByCustomer(acct.customer_guid);
+      summaries.push({
+        customer_guid: acct.customer_guid,
+        connected_at: acct.connected_at,
+        phone_guid: activePhone?.phone_guid ?? null,
+      });
+    }
+    return { accounts: summaries };
+  }
+
+  async setUpPhone(params: {
+    caller: CallerContext;
+    idempotencyKey: string | undefined;
+    body: unknown;
+  }): Promise<{ status: number; body: PhoneRecord }> {
+    if (!params.caller.isOperator) {
+      throw new AppProblemError('not-allowed', 'Only an operator may set up a Phone.', 403);
+    }
+    if (!params.idempotencyKey || !GUID_RE.test(params.idempotencyKey)) {
+      throw new AppProblemError('invalid-request', 'Idempotency-Key header must be a valid UUID.', 400, [
+        { path: '/Idempotency-Key', message: 'Valid UUID header is required.' },
+      ]);
+    }
+    const body = params.body as Record<string, unknown> | undefined;
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body) ||
+      typeof body.customer_guid !== 'string' ||
+      !GUID_RE.test(body.customer_guid) ||
+      !body.business ||
+      !body.template
+    ) {
+      throw new AppProblemError(
+        'invalid-request',
+        'customer_guid, business, and template are required.',
+        400,
+      );
+    }
+
+    const allowedKeys = new Set(['customer_guid', 'business', 'template']);
+    for (const k of Object.keys(body)) {
+      if (!allowedKeys.has(k)) {
+        throw new AppProblemError('invalid-request', `Unknown field "${k}" in request body.`, 400);
+      }
+    }
+
+    const customerGuid = body.customer_guid.toLowerCase();
+    const requestSha256 = hashCanonicalJson({
+      customer_guid: customerGuid,
+      business: body.business,
+      template: body.template,
+    });
+
+    const existingByIdem = await this.store.getPhoneByIdempotencyKey(params.idempotencyKey);
+    if (existingByIdem) {
+      if (existingByIdem.request_sha256 !== requestSha256) {
+        throw new AppProblemError(
+          'invalid-request',
+          'This Idempotency-Key was already used with different files.',
+          400,
+        );
+      }
+      if (existingByIdem.status === 'failed') {
+        existingByIdem.status = 'making';
+        existingByIdem.failure = null;
+        await this.store.updatePhone(existingByIdem);
+        this.launchSetupTask(existingByIdem, params.caller.bearerToken);
+      }
+      return { status: 200, body: toPublicPhoneRecord(existingByIdem, true) };
+    }
+
+    // Step 1 (check): Validate secrets, schemas, connection, single-phone rule, and transfer numbers.
+    assertNoSecrets({ business: body.business, template: body.template }, '');
+    const validBusiness = validateBusinessDescriptionFile(body.business);
+    const validTemplate = validatePhoneTemplateFile(body.template, validBusiness);
+
+    const account = await this.store.getPhoneAccount(customerGuid);
+    if (!account || !account.key_held || !account.encrypted_api_key) {
+      throw new AppProblemError(
+        'account-not-connected',
+        'The customer has not connected an account. Nothing is made or ordered.',
+        409,
+      );
+    }
+
+    const activePhone = await this.store.findActivePhoneByCustomer(customerGuid);
+    if (activePhone) {
+      throw new AppProblemError(
+        'customer-has-phone',
+        'The customer already has a Phone that has not been removed.',
+        409,
+      );
+    }
+
+    for (const personId of validTemplate.transfer_to) {
+      if (!account.people_ids.includes(personId)) {
+        throw new AppProblemError(
+          'transfer-number-missing',
+          `The Template names "${personId}", which the customer gave no number for.`,
+          409,
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const steps: PhoneReportStep[] = SETUP_STEPS.map((s) => ({
+      step: s,
+      outcome: s === 'check' ? 'done' : 'not-reached',
+      at: s === 'check' ? now : null,
+    }));
+
+    const phone: StoredPhoneRecord = {
+      phone_guid: uuidv7(),
+      customer_guid: customerGuid,
+      operator_guid: params.caller.userGuid,
+      name: validTemplate.name,
+      business_id: validBusiness.id,
+      business_json: validBusiness,
+      template_json: validTemplate,
+      receptionist_template_json: null,
+      status: 'making',
+      step: 'check',
+      steps_json: steps,
+      failure: null,
+      number: null,
+      telnyx_number_id: null,
+      telnyx_messaging_profile_id: null,
+      telnyx_assistant_id: null,
+      chatter: 'off',
+      chatter_switched_at: null,
+      template_guid: null,
+      receptionist_template_guid: null,
+      receptionist_guid: null,
+      instance_guid: null,
+      idempotency_key: params.idempotencyKey,
+      request_sha256: requestSha256,
+      last_report_json: null,
+      made_at: null,
+      removed_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const created = await this.store.createPhone(phone);
+    this.launchSetupTask(created, params.caller.bearerToken);
+
+    return { status: 202, body: toPublicPhoneRecord(created, true) };
+  }
+
+  private launchSetupTask(phone: StoredPhoneRecord, operatorBearerToken: string): void {
+    if (this.activeSetupTasks.has(phone.phone_guid)) return;
+    const task = this.executeSetupSteps(phone, operatorBearerToken).finally(() => {
+      this.activeSetupTasks.delete(phone.phone_guid);
+    });
+    this.activeSetupTasks.set(phone.phone_guid, task);
+  }
+
+  private isStepDone(phone: StoredPhoneRecord, step: PhoneSetupStep): boolean {
+    return phone.steps_json.some((s) => s.step === step && s.outcome === 'done');
+  }
+
+  private markStepDone(phone: StoredPhoneRecord, step: PhoneSetupStep): void {
+    const now = new Date().toISOString();
+    phone.step = step;
+    phone.steps_json = phone.steps_json.map((s) => (s.step === step ? { step, outcome: 'done', at: now } : s));
+  }
+
+  private markStepFailed(phone: StoredPhoneRecord, step: PhoneSetupStep, reason: string): void {
+    const now = new Date().toISOString();
+    phone.status = 'failed';
+    phone.failure = { step, reason: reason.slice(0, 300) || 'Step failed.' };
+    phone.steps_json = phone.steps_json.map((s) => (s.step === step ? { step, outcome: 'failed', at: now } : s));
+  }
+
+  private async executeSetupSteps(initialPhone: StoredPhoneRecord, operatorBearerToken: string): Promise<void> {
+    let phone = (await this.store.getPhone(initialPhone.phone_guid)) ?? initialPhone;
+    const account = await this.store.getPhoneAccount(phone.customer_guid);
+    if (!account || !account.encrypted_api_key) {
+      this.markStepFailed(phone, 'store-business', 'Customer Telnyx account is no longer connected.');
+      await this.store.updatePhone(phone);
+      return;
+    }
+
+    const apiKey = decryptSecret(account.encrypted_api_key, this.config.secretEncryptionKey);
+    let currentStep: PhoneSetupStep = 'store-business';
+
+    try {
+      // Step 2: store-business
+      if (!this.isStepDone(phone, 'store-business')) {
+        currentStep = 'store-business';
+        this.markStepDone(phone, 'store-business');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 3: register-template (Phone Template)
+      if (!this.isStepDone(phone, 'register-template')) {
+        currentStep = 'register-template';
+        const reg = await this.gateway.registerTemplate({
+          bearerToken: operatorBearerToken,
+          idempotencyKey: uuidv7(),
+          name: phone.template_json.name,
+          parentTemplateGuid: null,
+          schema: phoneTemplateSchema,
+          template: phone.template_json,
+          sourceUri: null,
+        });
+        phone.template_guid = reg.guid;
+        this.markStepDone(phone, 'register-template');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 4: order-number
+      if (!this.isStepDone(phone, 'order-number')) {
+        currentStep = 'order-number';
+        try {
+          if (!phone.number) {
+            let reused: { id: string; phoneNumber: string } | null = null;
+            const priorNumbers = await this.store.findRemovedPhoneNumbersByCustomer(phone.customer_guid);
+            for (const candidate of priorNumbers) {
+              const activeOwner = await this.store.findActivePhoneByNumber(candidate);
+              if (activeOwner) continue;
+              const info = await this.telnyx.findNumberInAccount(apiKey, candidate);
+              if (info && info.status === 'active') {
+                reused = { id: info.id, phoneNumber: info.phoneNumber };
+                break;
+              }
+            }
+
+            if (reused) {
+              phone.number = reused.phoneNumber;
+              phone.telnyx_number_id = reused.id;
+            } else {
+              const ordered = await this.telnyx.orderLocalNumber(apiKey, phone.template_json.number);
+              const clash = await this.store.findActivePhoneByNumber(ordered.phoneNumber);
+              if (clash) {
+                throw new Error('Ordered telephone number is already assigned to another Phone.');
+              }
+              phone.number = ordered.phoneNumber;
+              phone.telnyx_number_id = ordered.id;
+            }
+          }
+          this.markStepDone(phone, 'order-number');
+          phone = await this.store.updatePhone(phone);
+          await this.events.emit(
+            buildEvent({
+              name: 'number.ordered',
+              outcome: 'ok',
+              template_guid: phone.template_guid,
+              actor_guid: phone.operator_guid,
+              data: { phone_guid: phone.phone_guid },
+            }),
+          );
+        } catch (err) {
+          await this.events.emit(
+            buildEvent({
+              name: 'number.ordered',
+              outcome: 'failed',
+              template_guid: phone.template_guid,
+              actor_guid: phone.operator_guid,
+              data: { phone_guid: phone.phone_guid },
+            }),
+          );
+          throw err;
+        }
+      }
+
+      // Step 5: create-receptionist
+      if (!this.isStepDone(phone, 'create-receptionist')) {
+        currentStep = 'create-receptionist';
+        const receptionistTemplate = deriveReceptionistTemplate(phone.template_json);
+        phone.receptionist_template_json = receptionistTemplate;
+
+        if (!phone.receptionist_template_guid) {
+          const recTpl = await this.gateway.registerTemplate({
+            bearerToken: operatorBearerToken,
+            idempotencyKey: uuidv7(),
+            name: receptionistTemplate.name,
+            parentTemplateGuid: null,
+            schema: receptionistTemplateSchema,
+            template: receptionistTemplate,
+            sourceUri: null,
+          });
+          phone.receptionist_template_guid = recTpl.guid;
+        }
+
+        if (!phone.telnyx_assistant_id) {
+          const { assistantId, recordingOff } = await this.telnyx.createAssistant({
+            apiKey,
+            template: receptionistTemplate,
+            name: receptionistTemplate.name,
+            publicBaseUrl: this.config.publicBaseUrl,
+            toolSecret: this.config.receptionistToolSecret,
+          });
+          if (!recordingOff) {
+            throw new Error('Telnyx assistant recording was not turned off.');
+          }
+          phone.telnyx_assistant_id = assistantId;
+        }
+
+        if (!phone.receptionist_guid) {
+          const gatewayConfig = {
+            customer_guid: phone.customer_guid,
+            phone_guid: phone.phone_guid,
+            business: receptionistTemplate.business,
+            voice: receptionistTemplate.voice,
+            language: receptionistTemplate.language,
+            calendar: receptionistTemplate.calendar,
+            recording: receptionistTemplate.recording,
+            telnyx_assistant_id: phone.telnyx_assistant_id,
+          };
+          const recInstance = await this.gateway.registerInstance({
+            bearerToken: operatorBearerToken,
+            idempotencyKey: uuidv7(),
+            name: receptionistTemplate.name,
+            templateGuid: phone.receptionist_template_guid,
+            configuration: gatewayConfig,
+            location: `${this.config.publicBaseUrl}/v1/receptionists/${phone.telnyx_assistant_id}`,
+          });
+          phone.receptionist_guid = recInstance.guid;
+
+          await this.store.createReceptionist({
+            instance_guid: recInstance.guid,
+            template_guid: phone.receptionist_template_guid,
+            parent_template_guid: null,
+            owner_guid: phone.customer_guid,
+            phone_guid: phone.phone_guid,
+            name: receptionistTemplate.name,
+            telnyx_assistant_id: phone.telnyx_assistant_id,
+            phone_number: phone.number,
+            template_json: receptionistTemplate,
+            status: 'active',
+            active: true,
+            recording: 'off',
+            created_at: new Date().toISOString(),
+          });
+        }
+
+        this.markStepDone(phone, 'create-receptionist');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 6: assign-number
+      if (!this.isStepDone(phone, 'assign-number')) {
+        currentStep = 'assign-number';
+        await this.telnyx.assignPhoneNumberToAssistant({
+          apiKey,
+          phoneNumber: phone.number!,
+          assistantId: phone.telnyx_assistant_id!,
+          webhookUrl: `${this.config.publicBaseUrl}/v1/webhooks/telnyx/calls`,
+        });
+        const msgAssign = await this.telnyx.assignPhoneNumberMessaging({
+          apiKey,
+          phoneNumber: phone.number!,
+          messagingWebhookUrl: `${this.config.publicBaseUrl}/tools/phone/message-events`,
+        });
+        phone.telnyx_messaging_profile_id = msgAssign.messagingProfileId;
+        this.markStepDone(phone, 'assign-number');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 7: make-event
+      if (!this.isStepDone(phone, 'make-event')) {
+        currentStep = 'make-event';
+        await this.calnode.ensureEvent({
+          slug: phone.template_json.calendar.event,
+          title: phone.template_json.calendar.title,
+          minutes: phone.template_json.calendar.minutes,
+        });
+        this.markStepDone(phone, 'make-event');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 8: register-phone
+      if (!this.isStepDone(phone, 'register-phone')) {
+        currentStep = 'register-phone';
+        const phoneConfig = {
+          customer_guid: phone.customer_guid,
+          phone_guid: phone.phone_guid,
+          business: phone.business_id,
+          number: phone.template_json.number,
+          calendar: phone.template_json.calendar,
+          chatter: { answers_per_day: phone.template_json.chatter.answers_per_day },
+          receptionist_guid: phone.receptionist_guid,
+        };
+        assertNoSecrets(phoneConfig, '/configuration');
+        assertNoPhoneNumbers(phoneConfig, '/configuration');
+
+        const phoneInstance = await this.gateway.registerInstance({
+          bearerToken: operatorBearerToken,
+          idempotencyKey: uuidv7(),
+          name: phone.name,
+          templateGuid: phone.template_guid!,
+          configuration: phoneConfig,
+          location: `${this.config.publicBaseUrl}/tools/phone/phones/${phone.phone_guid}`,
+        });
+        phone.instance_guid = phoneInstance.guid;
+        this.markStepDone(phone, 'register-phone');
+        phone = await this.store.updatePhone(phone);
+      }
+
+      // Step 9: finish
+      if (!this.isStepDone(phone, 'finish')) {
+        currentStep = 'finish';
+        const now = new Date().toISOString();
+        phone.status = 'running';
+        phone.made_at = now;
+        phone.failure = null;
+        this.markStepDone(phone, 'finish');
+        phone = await this.store.updatePhone(phone);
+
+        await this.events.emit(
+          buildEvent({
+            name: 'phone.made',
+            outcome: 'ok',
+            template_guid: phone.template_guid,
+            instance_guid: phone.instance_guid,
+            actor_guid: phone.operator_guid,
+            data: { phone_guid: phone.phone_guid },
+          }),
+        );
+      }
+    } catch (err) {
+      const reason = (err as Error).message || 'Set-up failed.';
+      this.markStepFailed(phone, currentStep, reason);
+      await this.store.updatePhone(phone);
+      await this.events.emit(
+        buildEvent({
+          name: 'phone.made',
+          outcome: 'failed',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: phone.operator_guid,
+          data: { phone_guid: phone.phone_guid, step: currentStep },
+        }),
+      );
+    }
+  }
+
+  private assertCanReadPhone(caller: CallerContext, phone: StoredPhoneRecord | null): StoredPhoneRecord {
+    if (!phone) {
+      throw new AppProblemError('not-found', 'Phone not found.', 404);
+    }
+    if (!caller.isOperator && phone.customer_guid !== caller.userGuid) {
+      throw new AppProblemError('not-found', 'Phone not found.', 404);
+    }
+    return phone;
+  }
+
+  async listPhones(caller: CallerContext): Promise<{ phones: PhoneRecord[] }> {
+    const rows = caller.isOperator
+      ? await this.store.listPhones()
+      : await this.store.listPhones(caller.userGuid);
+    return {
+      phones: rows.map((r) => toPublicPhoneRecord(r, true)),
+    };
+  }
+
+  async getPhone(caller: CallerContext, phoneGuid: string): Promise<PhoneRecord> {
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = this.assertCanReadPhone(caller, await this.store.getPhone(phoneGuid));
+    return toPublicPhoneRecord(phone, true);
+  }
+
+  private async buildLivePhoneReport(phone: StoredPhoneRecord, account: StoredPhoneAccount | null): Promise<PhoneReport> {
+    const keyHeld = Boolean(account?.key_held && account.encrypted_api_key);
+    let numberInAccount = false;
+    let numberOnReceptionist = false;
+    let assistantInAccount = false;
+    let recordingOff = true;
+    let whatsappConnected = false;
+    let messagesReachService = false;
+
+    if (keyHeld && account?.encrypted_api_key) {
+      const apiKey = decryptSecret(account.encrypted_api_key, this.config.secretEncryptionKey);
+      const inspected = await this.telnyx
+        .inspectPhoneState(apiKey, {
+          phoneNumber: phone.number,
+          assistantId: phone.telnyx_assistant_id,
+          expectedCallWebhookUrl: `${this.config.publicBaseUrl}/v1/webhooks/telnyx/calls`,
+          expectedMessageWebhookUrl: `${this.config.publicBaseUrl}/tools/phone/message-events`,
+        })
+        .catch(() => null);
+      if (inspected) {
+        numberInAccount = inspected.numberInAccount;
+        numberOnReceptionist = inspected.numberOnReceptionist;
+        assistantInAccount = inspected.assistantInAccount;
+        recordingOff = inspected.recordingOff;
+        whatsappConnected = inspected.whatsappConnected;
+        messagesReachService = inspected.messagesReachService;
+      }
+    }
+
+    const calExists = await this.calnode.eventExists(phone.template_json.calendar.event).catch(() => false);
+
+    const report: PhoneReport = {
+      schema_version: '1.0.0',
+      phone_guid: phone.phone_guid,
+      customer_guid: phone.customer_guid,
+      name: phone.name,
+      status: phone.status,
+      time: new Date().toISOString(),
+      template_guid: phone.template_guid,
+      receptionist_template_guid: phone.receptionist_template_guid,
+      receptionist_guid: phone.receptionist_guid,
+      instance_guid: phone.instance_guid,
+      account: {
+        key_held: keyHeld,
+      },
+      number: {
+        country: phone.template_json.number.country,
+        area_code: phone.template_json.number.area_code,
+        in_account: numberInAccount,
+        on_receptionist: numberOnReceptionist,
+      },
+      assistant: {
+        in_account: assistantInAccount,
+        recording_off: recordingOff,
+      },
+      calendar: {
+        provider: 'calnode',
+        event: phone.template_json.calendar.event,
+        exists: calExists,
+      },
+      chatter: {
+        status: phone.chatter,
+        whatsapp_connected: whatsappConnected,
+        messages_reach_service: messagesReachService,
+        switched_at: phone.chatter_switched_at,
+      },
+      steps: phone.steps_json,
+      failure: phone.failure,
+    };
+
+    if (!validatePhoneReportSchema(report)) {
+      throw new AppProblemError('internal', 'Generated Phone report failed phone-report.schema.json.', 500);
+    }
+    return report;
+  }
+
+  async getPhoneReport(caller: CallerContext, phoneGuid: string): Promise<PhoneReport> {
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = this.assertCanReadPhone(caller, await this.store.getPhone(phoneGuid));
+
+    if (phone.status === 'removed' && phone.last_report_json) {
+      return phone.last_report_json;
+    }
+
+    const account = await this.store.getPhoneAccount(phone.customer_guid);
+    return this.buildLivePhoneReport(phone, account);
+  }
+
+  async removePhone(caller: CallerContext, phoneGuid: string): Promise<PhoneRecord> {
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = this.assertCanReadPhone(caller, await this.store.getPhone(phoneGuid));
+
+    if (phone.status === 'making') {
+      throw new AppProblemError(
+        'set-up-running',
+        'Set-up is still running. Wait until it finishes or fails before removing.',
+        409,
+      );
+    }
+    if (phone.status === 'removed') {
+      return toPublicPhoneRecord(phone, true);
+    }
+
+    const neverRan = phone.made_at === null;
+    const account = await this.store.getPhoneAccount(phone.customer_guid);
+    const apiKey =
+      account?.key_held && account.encrypted_api_key
+        ? decryptSecret(account.encrypted_api_key, this.config.secretEncryptionKey)
+        : null;
+
+    // 2. Switch Chatter off & stop Telnyx sending number's reports
+    if (phone.chatter === 'on') {
+      phone.chatter = 'off';
+      phone.chatter_switched_at = new Date().toISOString();
+    }
+
+    if (apiKey) {
+      // 3. Take receptionist off the number & delete assistant (leave number in customer's account)
+      if (phone.number) {
+        await this.telnyx.unassignPhoneNumber(apiKey, phone.number).catch(() => {});
+      }
+      if (phone.telnyx_assistant_id) {
+        await this.telnyx.deleteAssistant(apiKey, phone.telnyx_assistant_id).catch(() => {});
+      }
+    }
+
+    await this.store.markReceptionistsByPhoneGuidInactive(phone.phone_guid);
+
+    // 4. Remove the calendar event from Calnode
+    await this.calnode.deleteEvent(phone.template_json.calendar.event).catch(() => {});
+
+    // Clear any temporary WhatsApp code
+    await this.store.deleteWhatsAppCode(phone.phone_guid);
+
+    // 5. Take the last report before destroying the key (for Phones that ran, key_held becomes false in the final report).
+    phone.status = 'removed';
+    phone.removed_at = new Date().toISOString();
+    const lastReport = await this.buildLivePhoneReport(phone, account);
+    if (!neverRan) {
+      lastReport.account.key_held = false;
+    }
+    lastReport.status = 'removed';
+    lastReport.chatter.status = 'off';
+    phone.last_report_json = lastReport;
+
+    // 6. Destroy our copy of customer's key, transfer numbers, and test callers (keep if Phone never ran)
+    if (!neverRan) {
+      await this.store.destroyPhoneAccountSecrets(phone.customer_guid);
+    }
+
+    // 7. Mark removed and emit event
+    const saved = await this.store.updatePhone(phone);
+    await this.events.emit(
+      buildEvent({
+        name: 'phone.removed',
+        outcome: 'ok',
+        template_guid: saved.template_guid,
+        instance_guid: saved.instance_guid,
+        actor_guid: caller.userGuid,
+        data: { phone_guid: saved.phone_guid },
+      }),
+    );
+
+    return toPublicPhoneRecord(saved, true);
+  }
+
+  async readWhatsAppCode(caller: CallerContext, phoneGuid: string): Promise<WhatsAppCode> {
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = await this.store.getPhone(phoneGuid);
+    // Strictly only the customer whose Phone it is (never an operator or another customer).
+    if (!phone || caller.isOperator || phone.customer_guid !== caller.userGuid) {
+      throw new AppProblemError('not-found', 'Phone not found.', 404);
+    }
+    if (phone.status !== 'running') {
+      throw new AppProblemError('phone-not-running', 'The Phone is not running.', 409);
+    }
+
+    const stored = await this.store.getWhatsAppCode(phone.phone_guid);
+    if (!stored || Date.parse(stored.expires_at) <= Date.now()) {
+      if (stored) {
+        await this.store.deleteWhatsAppCode(phone.phone_guid);
+      }
+      throw new AppProblemError('no-code', 'No WhatsApp code reached the Phone number in the last ten minutes.', 404);
+    }
+
+    const code = decryptSecret(stored.encrypted_code, this.config.secretEncryptionKey);
+    return {
+      code,
+      received_at: stored.received_at,
+      expires_at: stored.expires_at,
+    };
+  }
+
+  async switchChatterOn(caller: CallerContext, phoneGuid: string): Promise<PhoneRecord> {
+    if (!caller.isOperator) {
+      throw new AppProblemError('not-allowed', 'Only an operator may switch Chatter on.', 403);
+    }
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = await this.store.getPhone(phoneGuid);
+    if (!phone) {
+      throw new AppProblemError('not-found', 'Phone not found.', 404);
+    }
+    if (phone.status !== 'running' || !phone.number) {
+      await this.events.emit(
+        buildEvent({
+          name: 'chatter.switched_on',
+          outcome: 'refused',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: caller.userGuid,
+          data: { phone_guid: phone.phone_guid },
+        }),
+      );
+      throw new AppProblemError('phone-not-running', 'The Phone is not running. Nothing was changed.', 409);
+    }
+
+    if (phone.chatter === 'on') {
+      return toPublicPhoneRecord(phone, true);
+    }
+
+    const account = await this.store.getPhoneAccount(phone.customer_guid);
+    if (!account?.key_held || !account.encrypted_api_key) {
+      throw new AppProblemError('account-not-connected', 'Customer account is not connected.', 409);
+    }
+    const apiKey = decryptSecret(account.encrypted_api_key, this.config.secretEncryptionKey);
+
+    const waStatus = await this.telnyx.getWhatsAppPhoneStatus(apiKey, phone.number);
+    if (!waStatus.connected) {
+      await this.events.emit(
+        buildEvent({
+          name: 'chatter.switched_on',
+          outcome: 'refused',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: caller.userGuid,
+          data: { phone_guid: phone.phone_guid },
+        }),
+      );
+      throw new AppProblemError(
+        'whatsapp-not-connected',
+        'WhatsApp does not show the Phone number as connected in the customer account.',
+        409,
+      );
+    }
+
+    const webhookRes = await this.telnyx.enableWhatsAppChatterWebhook({
+      apiKey,
+      phoneNumber: phone.number,
+      messagingProfileId: phone.telnyx_messaging_profile_id ?? waStatus.messagingProfileId,
+      messagingWebhookUrl: `${this.config.publicBaseUrl}/tools/phone/message-events`,
+    });
+
+    phone.chatter = 'on';
+    phone.chatter_switched_at = new Date().toISOString();
+    phone.telnyx_messaging_profile_id = webhookRes.messagingProfileId;
+    const updated = await this.store.updatePhone(phone);
+
+    await this.events.emit(
+      buildEvent({
+        name: 'chatter.switched_on',
+        outcome: 'ok',
+        template_guid: updated.template_guid,
+        instance_guid: updated.instance_guid,
+        actor_guid: caller.userGuid,
+        data: { phone_guid: updated.phone_guid },
+      }),
+    );
+
+    return toPublicPhoneRecord(updated, true);
+  }
+
+  async switchChatterOff(caller: CallerContext, phoneGuid: string): Promise<PhoneRecord> {
+    this.assertGuid(phoneGuid, 'phone_guid');
+    const phone = this.assertCanReadPhone(caller, await this.store.getPhone(phoneGuid));
+    if (phone.status !== 'running') {
+      throw new AppProblemError('phone-not-running', 'The Phone is not running. Nothing was changed.', 409);
+    }
+
+    if (phone.chatter === 'off') {
+      return toPublicPhoneRecord(phone, true);
+    }
+
+    phone.chatter = 'off';
+    phone.chatter_switched_at = new Date().toISOString();
+    const updated = await this.store.updatePhone(phone);
+
+    await this.events.emit(
+      buildEvent({
+        name: 'chatter.switched_off',
+        outcome: 'ok',
+        template_guid: updated.template_guid,
+        instance_guid: updated.instance_guid,
+        actor_guid: caller.userGuid,
+        data: { phone_guid: updated.phone_guid },
+      }),
+    );
+
+    return toPublicPhoneRecord(updated, true);
+  }
+
+  private getLocalDateInTimezone(timezone: string, date = new Date()): string {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  }
+
+  async receiveMessageEvent(params: {
+    rawBody: Buffer;
+    signature: string | undefined;
+    timestamp: string | undefined;
+    body: {
+      data?: {
+        id?: string;
+        event_type?: string;
+        occurred_at?: string;
+        payload?: Record<string, unknown>;
+      };
+    };
+  }): Promise<{ received: true }> {
+    const payload = params.body?.data?.payload ?? {};
+    const eventType = String(params.body?.data?.event_type ?? '');
+
+    const toField = payload.to;
+    let rawToNumber = '';
+    let toLineType = '';
+    if (Array.isArray(toField) && toField.length > 0 && toField[0] && typeof toField[0] === 'object') {
+      const firstTo = toField[0] as { phone_number?: unknown; line_type?: unknown };
+      rawToNumber = typeof firstTo.phone_number === 'string' ? firstTo.phone_number : '';
+      toLineType = typeof firstTo.line_type === 'string' ? firstTo.line_type : '';
+    } else if (typeof toField === 'string') {
+      rawToNumber = toField;
+    }
+
+    let normalizedTo = '';
+    try {
+      if (rawToNumber) normalizedTo = normalizePhoneNumber(rawToNumber);
+    } catch {
+      normalizedTo = '';
+    }
+
+    const phone = normalizedTo ? await this.store.findActivePhoneByNumber(normalizedTo) : null;
+    const account = phone ? await this.store.getPhoneAccount(phone.customer_guid) : null;
+    const publicKey =
+      account?.key_held && account.encrypted_public_key
+        ? decryptSecret(account.encrypted_public_key, this.config.secretEncryptionKey)
+        : '';
+
+    if (
+      !phone ||
+      !account?.key_held ||
+      !verifyTelnyxSignature(params.rawBody, params.signature, params.timestamp, publicKey)
+    ) {
+      throw new AppProblemError(
+        'signature-refused',
+        'The message report is not signed by the account of the Phone it names.',
+        401,
+      );
+    }
+
+    const direction = typeof payload.direction === 'string' ? payload.direction.toLowerCase() : 'inbound';
+    if (eventType !== 'message.received' || (direction !== 'inbound' && direction !== 'incoming')) {
+      return { received: true };
+    }
+
+    const messageId =
+      typeof payload.id === 'string' && payload.id.trim()
+        ? payload.id.trim()
+        : typeof params.body?.data?.id === 'string' && params.body.data.id.trim()
+          ? params.body.data.id.trim()
+          : '';
+    if (messageId) {
+      const isFirst = await this.store.markMessageEventProcessed(phone.phone_guid, messageId);
+      if (!isFirst) {
+        return { received: true };
+      }
+    }
+
+    const fromField = payload.from;
+    let rawFromNumber = '';
+    let fromProvider = '';
+    if (fromField && typeof fromField === 'object') {
+      const fromObj = fromField as { phone_number?: unknown; provider?: unknown };
+      rawFromNumber = typeof fromObj.phone_number === 'string' ? fromObj.phone_number : '';
+      fromProvider = typeof fromObj.provider === 'string' ? fromObj.provider : '';
+    } else if (typeof fromField === 'string') {
+      rawFromNumber = fromField;
+    }
+
+    const msgType = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
+    const isWhatsApp =
+      msgType === 'whatsapp' ||
+      fromProvider.toLowerCase() === 'whatsapp' ||
+      toLineType.toLowerCase() === 'whatsapp' ||
+      Boolean(payload.whatsapp_message);
+
+    // Step 2: Text (SMS) message -> extract WhatsApp verification code only; keep nothing else.
+    if (!isWhatsApp) {
+      const smsText = typeof payload.text === 'string' ? payload.text : '';
+      const code = extractWhatsAppVerificationCode(smsText);
+      if (code && phone.status === 'running') {
+        const now = new Date();
+        const expires = new Date(now.getTime() + 10 * 60_000);
+        await this.store.upsertWhatsAppCode({
+          phone_guid: phone.phone_guid,
+          customer_guid: phone.customer_guid,
+          encrypted_code: encryptSecret(code, this.config.secretEncryptionKey),
+          received_at: now.toISOString(),
+          expires_at: expires.toISOString(),
+        });
+      }
+      return { received: true };
+    }
+
+    // Step 3: Decide whether to ignore WhatsApp message
+    if (phone.status !== 'running' || phone.chatter !== 'on') {
+      await this.events.emit(
+        buildEvent({
+          name: 'message.ignored',
+          outcome: 'ok',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: null,
+          data: { phone_guid: phone.phone_guid, reason: 'chatter-off' },
+        }),
+      );
+      return { received: true };
+    }
+
+    let normalizedFrom = '';
+    try {
+      if (rawFromNumber) normalizedFrom = normalizePhoneNumber(rawFromNumber);
+    } catch {
+      normalizedFrom = '';
+    }
+
+    const testCallers: string[] = account.encrypted_test_callers_json
+      ? (JSON.parse(decryptSecret(account.encrypted_test_callers_json, this.config.secretEncryptionKey)) as string[])
+      : [];
+
+    if (!normalizedFrom || !testCallers.includes(normalizedFrom)) {
+      await this.events.emit(
+        buildEvent({
+          name: 'message.ignored',
+          outcome: 'ok',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: null,
+          data: { phone_guid: phone.phone_guid, reason: 'not-a-test-caller' },
+        }),
+      );
+      return { received: true };
+    }
+
+    const localDate = this.getLocalDateInTimezone(phone.template_json.calendar.timezone);
+    const usedToday = await this.store.getChatterDailyCount(phone.phone_guid, localDate);
+    if (usedToday >= phone.template_json.chatter.answers_per_day) {
+      await this.events.emit(
+        buildEvent({
+          name: 'message.ignored',
+          outcome: 'ok',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: null,
+          data: { phone_guid: phone.phone_guid, reason: 'limit-reached' },
+        }),
+      );
+      return { received: true };
+    }
+
+    const apiKey = decryptSecret(account.encrypted_api_key!, this.config.secretEncryptionKey);
+    const senderHash = hashSenderPhone(phone.phone_guid, normalizedFrom, this.config.secretEncryptionKey);
+    const existingSession = await this.store.getChatterSession(phone.phone_guid, senderHash);
+    const nowMs = Date.now();
+    const isNewChat =
+      !existingSession || nowMs - Date.parse(existingSession.last_message_at) > 24 * 60 * 60 * 1000;
+
+    const mediaArr = Array.isArray(payload.media) ? payload.media : [];
+    const rawText = typeof payload.text === 'string' ? payload.text.trim() : '';
+    const hasInteractiveOrNonText = Boolean(
+      mediaArr.length > 0 ||
+        (payload.payload && typeof payload.payload === 'object') ||
+        (payload.whatsapp_message &&
+          typeof payload.whatsapp_message === 'object' &&
+          (payload.whatsapp_message as { type?: string }).type !== 'text'),
+    );
+    const isPlainText = rawText.length > 0 && !hasInteractiveOrNonText;
+    const kind: 'answer' | 'text-only' = isPlainText ? 'answer' : 'text-only';
+    const messageWebhookUrl = `${this.config.publicBaseUrl}/tools/phone/message-events`;
+
+    try {
+      // Step 4: Open (if message starts a chat, send opening first — not counted in answers_per_day)
+      if (isNewChat) {
+        await this.telnyx.sendWhatsAppReply({
+          apiKey,
+          fromNumber: phone.number!,
+          toNumber: normalizedFrom,
+          messagingProfileId: phone.telnyx_messaging_profile_id,
+          webhookUrl: messageWebhookUrl,
+          text: phone.template_json.chatter.opening,
+        });
+      }
+
+      let conversationId = isNewChat ? null : existingSession!.telnyx_conversation_id;
+
+      // Step 5 & 6: Reply based on kind
+      if (!isPlainText) {
+        await this.telnyx.sendWhatsAppReply({
+          apiKey,
+          fromNumber: phone.number!,
+          toNumber: normalizedFrom,
+          messagingProfileId: phone.telnyx_messaging_profile_id,
+          webhookUrl: messageWebhookUrl,
+          text: phone.template_json.chatter.text_only,
+        });
+        if (!conversationId) {
+          conversationId = uuidv7();
+        }
+      } else {
+        const prompt = [
+          '[Channel: WhatsApp written chat. Reply in plain text using only Business Knowledge.',
+          'Do NOT call book_consultation or transfer_call. If asked to book or speak to someone, ask the person to call this telephone number.]',
+          `Customer message: ${rawText}`,
+        ].join(' ');
+        const chatRes = await this.telnyx.askAssistantText({
+          apiKey,
+          assistantId: phone.telnyx_assistant_id!,
+          conversationId,
+          message: prompt,
+          metadata: { channel: 'whatsapp', phone_guid: phone.phone_guid },
+        });
+        conversationId = chatRes.conversationId;
+
+        await this.telnyx.sendWhatsAppReply({
+          apiKey,
+          fromNumber: phone.number!,
+          toNumber: normalizedFrom,
+          messagingProfileId: phone.telnyx_messaging_profile_id,
+          webhookUrl: messageWebhookUrl,
+          text: chatRes.reply,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      await this.store.upsertChatterSession({
+        session_guid: existingSession?.session_guid ?? uuidv7(),
+        phone_guid: phone.phone_guid,
+        sender_hash: senderHash,
+        telnyx_conversation_id: conversationId,
+        last_message_at: nowIso,
+        created_at: existingSession?.created_at ?? nowIso,
+      });
+
+      await this.store.incrementChatterDailyCount(phone.phone_guid, localDate);
+
+      await this.events.emit(
+        buildEvent({
+          name: 'message.answered',
+          outcome: 'ok',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: null,
+          data: { phone_guid: phone.phone_guid, kind },
+        }),
+      );
+    } catch {
+      await this.events.emit(
+        buildEvent({
+          name: 'message.answered',
+          outcome: 'failed',
+          template_guid: phone.template_guid,
+          instance_guid: phone.instance_guid,
+          actor_guid: null,
+          data: { phone_guid: phone.phone_guid, kind },
+        }),
+      );
+    }
+
+    return { received: true };
+  }
+
+  // ===========================================================================
+  // SOW 00-04 Operations (preserved + updated for Phone integration)
+  // ===========================================================================
+
+  private async resolveOwnerTelephonyCredentials(ownerGuid: string, phoneGuid?: string | null): Promise<{
+    apiKey: string;
+    publicKey: string;
+    fromNumber: string | null;
+    transferTargets: Record<string, string>;
+    allowedTestCallers: string[] | null;
+  }> {
+    if (phoneGuid) {
+      const phone = await this.store.getPhone(phoneGuid);
+      if (!phone || phone.status === 'removed') {
+        throw new AppProblemError('phone-not-running', 'This Phone has been removed.', 409);
+      }
+      const acct = await this.store.getPhoneAccount(phone.customer_guid);
+      if (!acct || !acct.key_held || !acct.encrypted_api_key) {
+        throw new AppProblemError('account-not-connected', 'Customer Telnyx account is not connected.', 409);
+      }
+      return {
+        apiKey: decryptSecret(acct.encrypted_api_key, this.config.secretEncryptionKey),
+        publicKey: acct.encrypted_public_key
+          ? decryptSecret(acct.encrypted_public_key, this.config.secretEncryptionKey)
+          : '',
+        fromNumber: phone.number,
+        transferTargets: acct.encrypted_people_json
+          ? (JSON.parse(decryptSecret(acct.encrypted_people_json, this.config.secretEncryptionKey)) as Record<string, string>)
+          : {},
+        allowedTestCallers: acct.encrypted_test_callers_json
+          ? (JSON.parse(decryptSecret(acct.encrypted_test_callers_json, this.config.secretEncryptionKey)) as string[])
+          : [],
+      };
+    }
+
+    const connection = await this.store.getTelnyxConnection(ownerGuid);
+    if (!connection) {
+      throw new AppProblemError('rule-violation', 'Connect your Telnyx account before using this operation.', 400);
+    }
+    return {
+      apiKey: decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey),
+      publicKey: connection.encrypted_public_key
+        ? decryptSecret(connection.encrypted_public_key, this.config.secretEncryptionKey)
+        : this.config.telnyxPublicKey,
+      fromNumber: connection.phone_number,
+      transferTargets: this.config.transferTargets,
+      allowedTestCallers: null,
+    };
+  }
+
+  private async assertNotRemovedPhone(rec: StoredReceptionist): Promise<void> {
+    if (!rec.phone_guid) return;
+    const phone = await this.store.getPhone(rec.phone_guid);
+    if (!phone || phone.status === 'removed') {
+      throw new AppProblemError('phone-not-running', 'The Phone for this receptionist has been removed.', 409);
+    }
   }
 
   async connectTelnyx(
@@ -165,22 +1422,39 @@ export class CommunicationAssistantService {
     idempotencyKey: string;
     templateGuid: string;
     name?: string;
+    phoneGuid?: string | null;
+    overridePhoneNumber?: string | null;
   }): Promise<{ status: number; body: ReceptionistRecord; replayed: boolean }> {
     this.assertGuid(params.templateGuid, 'template_guid');
 
     return this.runIdempotent(params.ownerGuid, 'create_receptionist', params.idempotencyKey, async () => {
-      const connection = await this.store.getTelnyxConnection(params.ownerGuid);
-      if (!connection) {
-        await this.events.emit(
-          buildEvent({
-            name: 'receptionist.created',
-            outcome: 'refused',
-            template_guid: params.templateGuid,
-            actor_guid: params.ownerGuid,
-            data: { reason: 'telnyx-not-connected' },
-          }),
-        );
-        throw new AppProblemError('rule-violation', 'Connect your Telnyx account before creating a receptionist.', 400);
+      let apiKey: string;
+      let targetPhoneNumber: string | null = params.overridePhoneNumber ?? null;
+
+      if (params.phoneGuid) {
+        const phone = await this.store.getPhone(params.phoneGuid);
+        if (!phone || phone.status === 'removed') {
+          throw new AppProblemError('phone-not-running', 'The Phone for this receptionist has been removed.', 409);
+        }
+        const creds = await this.resolveOwnerTelephonyCredentials(params.ownerGuid, params.phoneGuid);
+        apiKey = creds.apiKey;
+        targetPhoneNumber = targetPhoneNumber ?? creds.fromNumber;
+      } else {
+        const connection = await this.store.getTelnyxConnection(params.ownerGuid);
+        if (!connection) {
+          await this.events.emit(
+            buildEvent({
+              name: 'receptionist.created',
+              outcome: 'refused',
+              template_guid: params.templateGuid,
+              actor_guid: params.ownerGuid,
+              data: { reason: 'telnyx-not-connected' },
+            }),
+          );
+          throw new AppProblemError('rule-violation', 'Connect your Telnyx account before creating a receptionist.', 400);
+        }
+        apiKey = decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey);
+        targetPhoneNumber = targetPhoneNumber ?? connection.phone_number;
       }
 
       const templateRecord = await this.gateway.getTemplate({
@@ -204,7 +1478,6 @@ export class CommunicationAssistantService {
         throw err;
       }
 
-      const apiKey = decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey);
       const receptionistName = (params.name?.trim() || validTemplate.name).slice(0, 80);
 
       const { assistantId, recordingOff } = await this.telnyx.createAssistant({
@@ -228,16 +1501,15 @@ export class CommunicationAssistantService {
         throw new AppProblemError('rule-violation', 'Recording must be off on the Telnyx assistant.', 400);
       }
 
-      if (connection.phone_number) {
+      if (targetPhoneNumber) {
         await this.telnyx.assignPhoneNumberToAssistant({
           apiKey,
-          phoneNumber: connection.phone_number,
+          phoneNumber: targetPhoneNumber,
           assistantId,
           webhookUrl: `${this.config.publicBaseUrl}/v1/webhooks/telnyx/calls`,
         });
       }
 
-      // Register Instance in the Standard Instantiation Gateway with zero secrets and zero phone numbers.
       const gatewayConfig = {
         business: validTemplate.business,
         voice: validTemplate.voice,
@@ -263,9 +1535,10 @@ export class CommunicationAssistantService {
         template_guid: params.templateGuid,
         parent_template_guid: templateRecord.parent_template_guid,
         owner_guid: params.ownerGuid,
+        phone_guid: params.phoneGuid ?? null,
         name: receptionistName,
         telnyx_assistant_id: assistantId,
-        phone_number: connection.phone_number,
+        phone_number: targetPhoneNumber,
         template_json: validTemplate,
         status: 'active',
         active: true,
@@ -313,6 +1586,7 @@ export class CommunicationAssistantService {
       if (!rec || rec.owner_guid !== params.ownerGuid) {
         throw new AppProblemError('not-found', 'Receptionist not found.', 404);
       }
+      await this.assertNotRemovedPhone(rec);
 
       assertNoSecrets({ greeting: params.greeting, knowledge: params.knowledge, reason: params.reason }, '');
 
@@ -384,81 +1658,99 @@ export class CommunicationAssistantService {
     }
     this.inFlightApprovals.add(params.changeGuid);
     try {
-      return await this.runIdempotent(params.ownerGuid, `approve_change:${params.changeGuid}`, params.idempotencyKey, async () => {
-      const change = await this.store.getChange(params.changeGuid);
-      if (!change || change.owner_guid !== params.ownerGuid) {
-        throw new AppProblemError('not-found', 'Change request not found.', 404);
-      }
-      if (change.status !== 'pending') {
-        throw new AppProblemError('rule-violation', `Change is already ${change.status}.`, 400);
-      }
+      return await this.runIdempotent(
+        params.ownerGuid,
+        `approve_change:${params.changeGuid}`,
+        params.idempotencyKey,
+        async () => {
+          const change = await this.store.getChange(params.changeGuid);
+          if (!change || change.owner_guid !== params.ownerGuid) {
+            throw new AppProblemError('not-found', 'Change request not found.', 404);
+          }
+          if (change.status !== 'pending') {
+            throw new AppProblemError('rule-violation', `Change is already ${change.status}.`, 400);
+          }
 
-      const oldRec = await this.store.getReceptionist(change.instance_guid);
-      if (!oldRec || oldRec.owner_guid !== params.ownerGuid) {
-        throw new AppProblemError('not-found', 'Original receptionist not found.', 404);
-      }
+          const oldRec = await this.store.getReceptionist(change.instance_guid);
+          if (!oldRec || oldRec.owner_guid !== params.ownerGuid) {
+            throw new AppProblemError('not-found', 'Original receptionist not found.', 404);
+          }
+          await this.assertNotRemovedPhone(oldRec);
 
-      const updatedTemplate: ReceptionistTemplate = structuredClone(oldRec.template_json);
-      if (change.field === 'greeting' && change.greeting) {
-        updatedTemplate.greeting = change.greeting;
-      } else if (change.field === 'knowledge' && change.knowledge) {
-        updatedTemplate.knowledge = change.knowledge;
-      }
-      validateReceptionistTemplate(updatedTemplate);
+          const updatedTemplate: ReceptionistTemplate = structuredClone(oldRec.template_json);
+          if (change.field === 'greeting' && change.greeting) {
+            updatedTemplate.greeting = change.greeting;
+          } else if (change.field === 'knowledge' && change.knowledge) {
+            updatedTemplate.knowledge = change.knowledge;
+          }
+          validateReceptionistTemplate(updatedTemplate);
 
-      const newTemplateRecord = await this.gateway.registerTemplate({
-        bearerToken: params.bearerToken,
-        idempotencyKey: uuidv7(),
-        name: updatedTemplate.name,
-        parentTemplateGuid: oldRec.template_guid,
-        schema: receptionistTemplateSchema,
-        template: updatedTemplate,
-        sourceUri: null,
-      });
+          const newTemplateRecord = await this.gateway.registerTemplate({
+            bearerToken: params.bearerToken,
+            idempotencyKey: uuidv7(),
+            name: updatedTemplate.name,
+            parentTemplateGuid: oldRec.template_guid,
+            schema: receptionistTemplateSchema,
+            template: updatedTemplate,
+            sourceUri: null,
+          });
 
-      const created = await this.createReceptionist({
-        ownerGuid: params.ownerGuid,
-        bearerToken: params.bearerToken,
-        idempotencyKey: uuidv7(),
-        templateGuid: newTemplateRecord.guid,
-        name: oldRec.name,
-      });
+          const created = await this.createReceptionist({
+            ownerGuid: params.ownerGuid,
+            bearerToken: params.bearerToken,
+            idempotencyKey: uuidv7(),
+            templateGuid: newTemplateRecord.guid,
+            name: oldRec.name,
+            phoneGuid: oldRec.phone_guid ?? null,
+            overridePhoneNumber: oldRec.phone_number,
+          });
 
-      // Old receptionist stays in records exactly as it was, but no longer answers the number.
-      await this.store.markReceptionistSuperseded(oldRec.instance_guid);
+          await this.store.markReceptionistSuperseded(oldRec.instance_guid);
 
-      const updatedChange = await this.store.updateChangeDecision({
-        changeGuid: change.change_guid,
-        status: 'approved',
-        newTemplateGuid: newTemplateRecord.guid,
-        newInstanceGuid: created.body.instance_guid,
-        decidedAt: new Date().toISOString(),
-      });
+          // If this receptionist belongs to a SOW 5 Phone, point that Phone (and its Chatter) to the new assistant.
+          if (oldRec.phone_guid) {
+            await this.store.updatePhoneByReceptionist({
+              phoneGuid: oldRec.phone_guid,
+              receptionistGuid: created.body.instance_guid,
+              receptionistTemplateGuid: newTemplateRecord.guid,
+              telnyxAssistantId: created.body.telnyx_assistant_id,
+              receptionistTemplateJson: updatedTemplate,
+            });
+          }
 
-      await this.events.emit(
-        buildEvent({
-          name: 'change.approved',
-          outcome: 'ok',
-          template_guid: oldRec.template_guid,
-          instance_guid: created.body.instance_guid,
-          actor_guid: params.ownerGuid,
-          data: {
-            change_guid: change.change_guid,
-            new_template_guid: newTemplateRecord.guid,
-          },
-        }),
+          const updatedChange = await this.store.updateChangeDecision({
+            changeGuid: change.change_guid,
+            status: 'approved',
+            newTemplateGuid: newTemplateRecord.guid,
+            newInstanceGuid: created.body.instance_guid,
+            decidedAt: new Date().toISOString(),
+          });
+
+          await this.events.emit(
+            buildEvent({
+              name: 'change.approved',
+              outcome: 'ok',
+              template_guid: oldRec.template_guid,
+              instance_guid: created.body.instance_guid,
+              actor_guid: params.ownerGuid,
+              data: {
+                change_guid: change.change_guid,
+                new_template_guid: newTemplateRecord.guid,
+              },
+            }),
+          );
+
+          return {
+            status: 200,
+            body: {
+              change: updatedChange,
+              new_template_guid: newTemplateRecord.guid,
+              new_receptionist: created.body,
+            },
+            replayed: false,
+          };
+        },
       );
-
-        return {
-          status: 200,
-          body: {
-            change: updatedChange,
-            new_template_guid: newTemplateRecord.guid,
-            new_receptionist: created.body,
-          },
-          replayed: false,
-        };
-      });
     } finally {
       this.inFlightApprovals.delete(params.changeGuid);
     }
@@ -523,6 +1815,7 @@ export class CommunicationAssistantService {
       if (!rec || rec.owner_guid !== params.ownerGuid) {
         throw new AppProblemError('not-found', 'Receptionist not found.', 404);
       }
+      await this.assertNotRemovedPhone(rec);
       if (!rec.template_json.outbound.allowed) {
         throw new AppProblemError('rule-violation', 'Outbound calls are not allowed by this Template.', 400);
       }
@@ -588,6 +1881,7 @@ export class CommunicationAssistantService {
         if (!rec || rec.owner_guid !== params.ownerGuid) {
           throw new AppProblemError('not-found', 'Receptionist not found.', 404);
         }
+        await this.assertNotRemovedPhone(rec);
         if (!rec.template_json.outbound.allowed) {
           throw new AppProblemError('rule-violation', 'Outbound calls are not allowed by this Template.', 400);
         }
@@ -602,17 +1896,15 @@ export class CommunicationAssistantService {
           throw new AppProblemError('rule-violation', 'Recipient is not on the agreed test callers list.', 400);
         }
 
-        const connection = await this.store.getTelnyxConnection(params.ownerGuid);
-        if (!connection || !connection.phone_number) {
+        const creds = await this.resolveOwnerTelephonyCredentials(params.ownerGuid, rec.phone_guid);
+        if (!creds.fromNumber) {
           throw new AppProblemError('rule-violation', 'Owner Telnyx phone number is not configured.', 400);
         }
 
-        const apiKey = decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey);
         const callGuid = uuidv7();
-
         const { callControlId } = await this.telnyx.placeOutboundCall({
-          apiKey,
-          fromNumber: connection.phone_number,
+          apiKey: creds.apiKey,
+          fromNumber: creds.fromNumber,
           toNumber: testCaller.phone_number,
           assistantId: rec.telnyx_assistant_id,
           webhookUrl: `${this.config.publicBaseUrl}/v1/webhooks/telnyx/calls`,
@@ -723,9 +2015,9 @@ export class CommunicationAssistantService {
     const toNumber = typeof payload.to === 'string' ? payload.to : '';
     const fromNumber = typeof payload.from === 'string' ? payload.from : '';
     const directionRaw = typeof payload.direction === 'string' ? payload.direction : 'incoming';
-    const direction: 'inbound' | 'outbound' = directionRaw === 'outgoing' || directionRaw === 'outbound' ? 'outbound' : 'inbound';
+    const direction: 'inbound' | 'outbound' =
+      directionRaw === 'outgoing' || directionRaw === 'outbound' ? 'outbound' : 'inbound';
 
-    // Identify the receptionist to retrieve the owner's Telnyx public key / API key
     const existingCall = callControlId ? await this.store.findCallByControlId(callControlId) : null;
     let rec: StoredReceptionist | null = existingCall
       ? await this.store.getReceptionist(existingCall.instance_guid)
@@ -738,24 +2030,45 @@ export class CommunicationAssistantService {
       rec = await this.store.findActiveReceptionistByPhone(fromNumber);
     }
 
-    const connection = rec ? await this.store.getTelnyxConnection(rec.owner_guid) : null;
-    const ownerPublicKey = connection?.encrypted_public_key
-      ? decryptSecret(connection.encrypted_public_key, this.config.secretEncryptionKey)
-      : this.config.telnyxPublicKey;
-
-    if (!verifyTelnyxSignature(params.rawBody, params.signature, params.timestamp, ownerPublicKey)) {
-      throw new AppProblemError('invalid-signature', 'Invalid or missing Telnyx webhook signature.', 401);
-    }
-
-    if (!rec || !connection) {
+    if (!rec) {
+      if (!verifyTelnyxSignature(params.rawBody, params.signature, params.timestamp, this.config.telnyxPublicKey)) {
+        throw new AppProblemError('invalid-signature', 'Invalid or missing Telnyx webhook signature.', 401);
+      }
       return { accepted: true, action: 'ignored', call_guid: null };
     }
 
-    const apiKey = decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey);
+    // Check against the account of the Phone (SOW 5) or SOW 00-04 telnyx_connections
+    let creds: {
+      apiKey: string;
+      publicKey: string;
+      allowedTestCallers: string[] | null;
+    };
+    try {
+      creds = await this.resolveOwnerTelephonyCredentials(rec.owner_guid, rec.phone_guid);
+    } catch {
+      throw new AppProblemError('invalid-signature', 'No active account for this Phone.', 401);
+    }
+
+    if (!verifyTelnyxSignature(params.rawBody, params.signature, params.timestamp, creds.publicKey)) {
+      throw new AppProblemError('invalid-signature', 'Invalid or missing Telnyx webhook signature.', 401);
+    }
 
     if (eventType === 'call.initiated' && direction === 'inbound') {
-      const callerAllowed = fromNumber ? await this.store.findTestCallerByPhone(rec.owner_guid, fromNumber) : null;
-      if (!callerAllowed) {
+      let isTestCaller = false;
+      if (fromNumber) {
+        if (creds.allowedTestCallers !== null) {
+          try {
+            const norm = normalizePhoneNumber(fromNumber);
+            isTestCaller = creds.allowedTestCallers.includes(norm);
+          } catch {
+            isTestCaller = false;
+          }
+        } else {
+          isTestCaller = Boolean(await this.store.findTestCallerByPhone(rec.owner_guid, fromNumber));
+        }
+      }
+
+      if (!isTestCaller) {
         const refusedCallGuid = uuidv7();
         await this.store.createCall({
           call_guid: refusedCallGuid,
@@ -770,7 +2083,7 @@ export class CommunicationAssistantService {
           cost_usd: 0,
         });
         if (callControlId) {
-          await this.telnyx.speakAndHangup(apiKey, callControlId, UNLISTED_OR_LIMIT_SENTENCE);
+          await this.telnyx.speakAndHangup(creds.apiKey, callControlId, UNLISTED_OR_LIMIT_SENTENCE);
         }
         await this.events.emit(
           buildEvent({
@@ -801,7 +2114,7 @@ export class CommunicationAssistantService {
           cost_usd: 0,
         });
         if (callControlId) {
-          await this.telnyx.speakAndHangup(apiKey, callControlId, UNLISTED_OR_LIMIT_SENTENCE);
+          await this.telnyx.speakAndHangup(creds.apiKey, callControlId, UNLISTED_OR_LIMIT_SENTENCE);
         }
         await this.events.emit(
           buildEvent({
@@ -831,7 +2144,7 @@ export class CommunicationAssistantService {
       });
 
       if (callControlId) {
-        await this.telnyx.answerCall(apiKey, callControlId, JSON.stringify({ call_guid: callGuid }));
+        await this.telnyx.answerCall(creds.apiKey, callControlId, JSON.stringify({ call_guid: callGuid }));
       }
 
       await this.events.emit(
@@ -849,14 +2162,15 @@ export class CommunicationAssistantService {
 
     if (eventType === 'call.answered' && existingCall && existingCall.outcome === 'in_progress') {
       if (callControlId) {
-        await this.telnyx.startAssistantOnCall(apiKey, callControlId, rec.telnyx_assistant_id);
-        this.scheduleMinuteLimit(apiKey, callControlId, rec.template_json.limits.minutes_per_call);
+        await this.telnyx.startAssistantOnCall(creds.apiKey, callControlId, rec.telnyx_assistant_id);
+        this.scheduleMinuteLimit(creds.apiKey, callControlId, rec.template_json.limits.minutes_per_call);
       }
       return { accepted: true, action: 'answered', call_guid: existingCall.call_guid };
     }
 
     if (eventType === 'call.cost' && existingCall) {
-      const totalCostRaw = payload.total_cost ?? payload.cost_usd ?? (payload.cost as { amount?: unknown } | undefined)?.amount;
+      const totalCostRaw =
+        payload.total_cost ?? payload.cost_usd ?? (payload.cost as { amount?: unknown } | undefined)?.amount;
       const costUsd = typeof totalCostRaw === 'number' ? totalCostRaw : Number(totalCostRaw ?? existingCall.cost_usd);
       if (Number.isFinite(costUsd) && costUsd >= 0) {
         await this.store.updateCall({ callGuid: existingCall.call_guid, costUsd });
@@ -929,6 +2243,14 @@ export class CommunicationAssistantService {
       }
     }
 
+    if (!instanceGuid || !callGuid) {
+      throw new AppProblemError(
+        'rule-violation',
+        'Bookings and transfers are only permitted during an active voice call.',
+        400,
+      );
+    }
+
     this.assertGuid(instanceGuid, 'instance_guid');
     this.assertGuid(callGuid, 'call_guid');
     return { instanceGuid, callGuid };
@@ -949,11 +2271,10 @@ export class CommunicationAssistantService {
   ): Promise<string> {
     try {
       const now = new Date();
-      // Cover remaining days of the current week plus all of next week (up to Sunday end of next week in timezone).
       const weekdayShort = new Intl.DateTimeFormat('en-US', { timeZone: timezone, weekday: 'short' }).format(now);
       const weekdayMap: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
       const dayOfWeek = weekdayMap[weekdayShort] ?? 1;
-      const daysUntilEndOfNextWeek = 7 - dayOfWeek + 8; // includes timezone offset buffer through end of next week
+      const daysUntilEndOfNextWeek = 7 - dayOfWeek + 8;
 
       const week1End = new Date(now.getTime() + 7 * 24 * 3600_000);
       const week2End = new Date(now.getTime() + daysUntilEndOfNextWeek * 24 * 3600_000);
@@ -974,7 +2295,9 @@ export class CommunicationAssistantService {
       ];
 
       const reqDate = requestedStartTime ? new Date(requestedStartTime) : null;
-      const hasValidFutureReq = Boolean(reqDate && !Number.isNaN(reqDate.getTime()) && reqDate.getTime() >= now.getTime() - 24 * 3600_000);
+      const hasValidFutureReq = Boolean(
+        reqDate && !Number.isNaN(reqDate.getTime()) && reqDate.getTime() >= now.getTime() - 24 * 3600_000,
+      );
       const requestedDayKey = hasValidFutureReq && reqDate ? dayKeyFmt.format(reqDate) : null;
 
       if (hasValidFutureReq && reqDate && reqDate.getTime() > week2End.getTime()) {
@@ -1070,6 +2393,7 @@ export class CommunicationAssistantService {
     if (!rec) {
       throw new AppProblemError('not-found', 'Receptionist not found.', 404);
     }
+    await this.assertNotRemovedPhone(rec);
 
     const eventSlug = rec.template_json.calendar.event;
     const timezone = rec.template_json.calendar.timezone;
@@ -1189,6 +2513,7 @@ export class CommunicationAssistantService {
     if (!rec) {
       throw new AppProblemError('not-found', 'Receptionist not found.', 404);
     }
+    await this.assertNotRemovedPhone(rec);
 
     if (!rec.template_json.transfer_to.includes(params.targetId)) {
       await this.events.emit(
@@ -1203,7 +2528,8 @@ export class CommunicationAssistantService {
       throw new AppProblemError('rule-violation', `Target "${params.targetId}" is not in transfer_to.`, 400);
     }
 
-    const targetNumber = this.config.transferTargets[params.targetId];
+    const creds = await this.resolveOwnerTelephonyCredentials(rec.owner_guid, rec.phone_guid);
+    const targetNumber = creds.transferTargets[params.targetId];
     if (!targetNumber) {
       await this.events.emit(
         buildEvent({
@@ -1218,8 +2544,7 @@ export class CommunicationAssistantService {
     }
 
     const call = await this.store.getCall(ctx.callGuid);
-    const connection = await this.store.getTelnyxConnection(rec.owner_guid);
-    if (!call || !call.telnyx_call_control_id || !connection) {
+    if (!call || !call.telnyx_call_control_id) {
       await this.events.emit(
         buildEvent({
           name: 'call.transferred',
@@ -1232,8 +2557,7 @@ export class CommunicationAssistantService {
       throw new AppProblemError('not-found', 'Active call control session not found.', 404);
     }
 
-    const apiKey = decryptSecret(connection.encrypted_api_key, this.config.secretEncryptionKey);
-    await this.telnyx.transferCall(apiKey, call.telnyx_call_control_id, targetNumber);
+    await this.telnyx.transferCall(creds.apiKey, call.telnyx_call_control_id, targetNumber);
     await this.store.updateCall({ callGuid: call.call_guid, outcome: 'transferred' });
 
     await this.events.emit(

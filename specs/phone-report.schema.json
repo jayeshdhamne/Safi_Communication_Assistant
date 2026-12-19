@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://safi.ai/schemas/00/phone-report/1.0.0/phone-report.schema.json",
+  "$comment": "Copyright 2026 Lotus AI Works LLC. Proprietary and confidential. SOW 00/14/01: The Phone and Chatter.",
+  "title": "Phone Report",
+  "description": "Exactly what was made for one customer's Phone. While the Service holds the customer's key it is written afresh from what exists at that moment. After removal it is the last report, taken during removal. Every field is required and unknown fields are refused. A report never contains a key, a password, a token, a code or a telephone number.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "phone_guid",
+    "customer_guid",
+    "name",
+    "status",
+    "time",
+    "template_guid",
+    "receptionist_template_guid",
+    "receptionist_guid",
+    "instance_guid",
+    "account",
+    "number",
+    "assistant",
+    "calendar",
+    "chatter",
+    "steps",
+    "failure"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Version of this schema the report was written for.",
+      "const": "1.0.0"
+    },
+    "phone_guid": {
+      "$ref": "#/$defs/guid"
+    },
+    "customer_guid": {
+      "description": "The customer the Phone belongs to.",
+      "$ref": "#/$defs/guid"
+    },
+    "name": {
+      "description": "The name in the Phone Template.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "status": {
+      "description": "making - set-up is under way. running - every step is done. failed - a step failed and set-up stopped. removed - the Phone was removed.",
+      "enum": [
+        "making",
+        "running",
+        "failed",
+        "removed"
+      ]
+    },
+    "time": {
+      "description": "When this report was written, in UTC (RFC 3339).",
+      "type": "string",
+      "format": "date-time"
+    },
+    "template_guid": {
+      "description": "The registered Phone Template, or null if it is not registered yet.",
+      "$ref": "#/$defs/guid_or_null"
+    },
+    "receptionist_template_guid": {
+      "description": "The registered Receptionist Template made from the Phone Template, or null.",
+      "$ref": "#/$defs/guid_or_null"
+    },
+    "receptionist_guid": {
+      "description": "The receptionist made for this Phone, or null.",
+      "$ref": "#/$defs/guid_or_null"
+    },
+    "instance_guid": {
+      "description": "The Phone's own registration as an Instance, or null.",
+      "$ref": "#/$defs/guid_or_null"
+    },
+    "account": {
+      "description": "The customer's own Telnyx account, as the Service sees it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key_held"
+      ],
+      "properties": {
+        "key_held": {
+          "description": "Whether the Service holds a copy of the customer's key. It is false after removal.",
+          "type": "boolean"
+        }
+      }
+    },
+    "number": {
+      "description": "The Phone's number, without the number itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "country",
+        "area_code",
+        "in_account",
+        "on_receptionist"
+      ],
+      "properties": {
+        "country": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}$"
+        },
+        "area_code": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{2,5}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "in_account": {
+          "description": "Whether the number this set-up ordered is in the customer's account.",
+          "type": "boolean"
+        },
+        "on_receptionist": {
+          "description": "Whether calls to the number reach the receptionist.",
+          "type": "boolean"
+        }
+      }
+    },
+    "assistant": {
+      "description": "The receptionist's Telnyx assistant in the customer's account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in_account",
+        "recording_off"
+      ],
+      "properties": {
+        "in_account": {
+          "description": "Whether the assistant exists in the customer's account.",
+          "type": "boolean"
+        },
+        "recording_off": {
+          "description": "Whether Telnyx shows recording as off for the assistant. True when there is no assistant.",
+          "type": "boolean"
+        }
+      }
+    },
+    "calendar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "event",
+        "exists"
+      ],
+      "properties": {
+        "provider": {
+          "const": "calnode"
+        },
+        "event": {
+          "$ref": "#/$defs/id"
+        },
+        "exists": {
+          "description": "Whether the event exists and can be booked.",
+          "type": "boolean"
+        }
+      }
+    },
+    "chatter": {
+      "description": "Chatter: the receptionist answering WhatsApp messages on the Phone's number.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "whatsapp_connected",
+        "messages_reach_service",
+        "switched_at"
+      ],
+      "properties": {
+        "status": {
+          "description": "off - WhatsApp messages are not answered. on - messages from test callers are answered.",
+          "enum": [
+            "off",
+            "on"
+          ]
+        },
+        "whatsapp_connected": {
+          "description": "Whether WhatsApp shows the Phone's number as connected, in the customer's own account.",
+          "type": "boolean"
+        },
+        "messages_reach_service": {
+          "description": "Whether Telnyx sends the number's WhatsApp messages to the Service.",
+          "type": "boolean"
+        },
+        "switched_at": {
+          "description": "When Chatter was last switched on or off, or null if it never was.",
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "steps": {
+      "description": "The nine steps of set-up, in order, each with what became of it.",
+      "type": "array",
+      "minItems": 9,
+      "maxItems": 9,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "step",
+          "outcome",
+          "at"
+        ],
+        "properties": {
+          "step": {
+            "$ref": "#/$defs/step"
+          },
+          "outcome": {
+            "description": "done - the step finished. failed - the step failed. not-reached - set-up stopped before it.",
+            "enum": [
+              "done",
+              "failed",
+              "not-reached"
+            ]
+          },
+          "at": {
+            "description": "When the step finished or failed, or null if it was not reached.",
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "failure": {
+      "description": "The step that failed and one plain sentence saying why, or null.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "step",
+            "reason"
+          ],
+          "properties": {
+            "step": {
+              "$ref": "#/$defs/step"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "guid": {
+      "description": "A standard UUID (RFC 9562), lower case.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "guid_or_null": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/guid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "id": {
+      "description": "A short ID: lower-case words joined by hyphens.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 63
+    },
+    "step": {
+      "description": "One of the nine steps of set-up, in order.",
+      "enum": [
+        "check",
+        "store-business",
+        "register-template",
+        "order-number",
+        "create-receptionist",
+        "assign-number",
+        "make-event",
+        "register-phone",
+        "finish"
+      ]
+    }
+  }
+}

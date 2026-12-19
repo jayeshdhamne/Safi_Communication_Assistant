@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0.0",
+  "phone_guid": "0193e5b0-2a10-7c41-9d02-1f2e3d4c5b6a",
+  "customer_guid": "0193e5a9-7f33-7a18-8b54-6c7d8e9f0a1b",
+  "name": "Marigold Tailors telephone",
+  "status": "running",
+  "time": "2026-12-18T16:42:07Z",
+  "template_guid": "0193e5b0-2f6e-7d09-a1c3-2b3c4d5e6f70",
+  "receptionist_template_guid": "0193e5b1-0c52-7e77-b2d4-3c4d5e6f7081",
+  "receptionist_guid": "0193e5b1-1a04-7f15-83e5-4d5e6f708192",
+  "instance_guid": "0193e5b1-6d9b-7023-94f6-5e6f708192a3",
+  "account": {
+    "key_held": true
+  },
+  "number": {
+    "country": "US",
+    "area_code": "415",
+    "in_account": true,
+    "on_receptionist": true
+  },
+  "assistant": {
+    "in_account": true,
+    "recording_off": true
+  },
+  "calendar": {
+    "provider": "calnode",
+    "event": "first-fitting",
+    "exists": true
+  },
+  "chatter": {
+    "status": "on",
+    "whatsapp_connected": true,
+    "messages_reach_service": true,
+    "switched_at": "2026-12-18T18:05:11Z"
+  },
+  "steps": [
+    {
+      "step": "check",
+      "outcome": "done",
+      "at": "2026-12-18T16:40:02Z"
+    },
+    {
+      "step": "store-business",
+      "outcome": "done",
+      "at": "2026-12-18T16:40:03Z"
+    },
+    {
+      "step": "register-template",
+      "outcome": "done",
+      "at": "2026-12-18T16:40:04Z"
+    },
+    {
+      "step": "order-number",
+      "outcome": "done",
+      "at": "2026-12-18T16:40:51Z"
+    },
+    {
+      "step": "create-receptionist",
+      "outcome": "done",
+      "at": "2026-12-18T16:41:20Z"
+    },
+    {
+      "step": "assign-number",
+      "outcome": "done",
+      "at": "2026-12-18T16:41:26Z"
+    },
+    {
+      "step": "make-event",
+      "outcome": "done",
+      "at": "2026-12-18T16:41:58Z"
+    },
+    {
+      "step": "register-phone",
+      "outcome": "done",
+      "at": "2026-12-18T16:42:01Z"
+    },
+    {
+      "step": "finish",
+      "outcome": "done",
+      "at": "2026-12-18T16:42:02Z"
+    }
+  ],
+  "failure": null
+}

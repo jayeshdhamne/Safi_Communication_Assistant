@@ -1,4 +1,4 @@
-# Communication Assistant (SOW 00-04)
+# Communication Assistant, The Phone & Chatter (SOW 00-04 + SOW 00/14/01)
 
 Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
 
@@ -22,19 +22,20 @@ Used exactly as published and never modified:
 
 ---
 
-## One-Page Guide to Using the Service
+## Guide & Operations
 
-1. **Sign In**: Open the Workshop UI and sign in with your Supabase Auth email/password. Each signed-in owner only sees their own receptionists, changes, test callers, and call records.
-2. **Connect Telnyx**: In **1. Connect Telnyx**, enter your Telnyx API v2 key, Ed25519 public key, and test phone number. Credentials are encrypted at rest and never enter chat, Templates, events, or logs.
-3. **Register a Template**: In **2. Register Receptionist Template**, upload or paste `specs/lotus-front-desk.receptionist-template.json` and click **Register Template**.
-4. **Add Agreed Test Callers**: In **3. Agreed Test Callers**, add the people who agreed in writing to call and be called. Calls from unlisted numbers receive a one-sentence test-line notice and end.
-5. **Create & Operate Receptionists in Workshop Chat**: Ask the Workshop AI to create a receptionist from your registered Template GUID, inspect call records (`list_calls` / `get_call`), propose a greeting/knowledge change (`propose_change`), or request an outbound call (`request_outbound_call`).
-6. **Approve or Reject (Human-Only)**: Pending changes and outbound call requests appear under **4. Owner Approvals**. Only clicking **Approve** or **Reject** moves a change live (creating a new Template + new Telnyx assistant + moving the number) or places an outbound call.
-7. **Live Calls & Bookings**: Inbound callers on the test list are greeted as an AI, answered strictly from Template knowledge, and can book `free-consultation` in Calnode via n8n (`book_consultation`) or transfer to an ID in `transfer_to` (`transfer_call`).
+See [GUIDE.md](GUIDE.md) for the complete 1-page Operator Guide and 1-page Simulated Customer Tester Guide.
+
+### Quick Summary
+1. **Customer Connects Own Account** (`PUT /tools/phone/account`): Customer signs into the Workshop UI (**Phone & Chatter** tab), submits their Telnyx API key, agreed test callers, transfer target phone numbers, and charge consent (`agrees_to_charges: true`).
+2. **Operator Sets Up Customer Phone** (`POST /tools/phone/phones` or `npm run phone -- set-up <customer_guid> <business.json> <phone-template.json>`): Runs 9 idempotent, resumable steps — validates schemas & rules, stores business facts, registers Phone Template & Instance on the Gateway, orders a Telnyx number (`best_effort=true` fallback supported when exact area code inventory is empty), creates a dedicated Telnyx voice assistant, assigns voice + messaging webhooks, creates the Calnode booking event, and marks `running`.
+3. **WhatsApp Connection & 2FA OTP** (`GET /tools/phone/phones/{phone_guid}/whatsapp-code`): Customer completes Telnyx/Meta Embedded Signup using a 10-minute SMS OTP readable strictly by that customer (never by operators, AI tools, logs, or events).
+4. **Chatter On/Off & Message Handling** (`POST /tools/phone/phones/{phone_guid}/chatter`, `/chatter/off`, `/tools/phone/message-events`): Ed25519-verified Telnyx message webhooks handle SMS OTP capture and WhatsApp replies to test callers (opening message once per 24h session, fixed reply for non-text messages, no bookings/transfers in chat, timezone-aware `answers_per_day` cap, deduplicated webhooks, zero stored/logged message words).
+5. **Removal** (`POST /tools/phone/phones/{phone_guid}/removal`): Cleans up Telnyx assistant & Calnode event, leaves the Telnyx number and WhatsApp connection in the customer's account, snapshots the final Report, and destroys customer secrets (preserving secrets if set-up never reached `running`). Lotus AI Works's SOW 00-04 front desk remains untouched.
 
 ---
 
-## EC2 Run Commands
+## EC2 Run & CLI Commands
 
 ```bash
 npm install
@@ -44,10 +45,21 @@ npm run build
 npm test
 ```
 
-Start the local Gateway stub (until Lotus AI Works supplies the real Gateway) and the Communication Assistant service:
+Operator CLI (`src/cli/phone.ts`):
 
 ```bash
-pm2 start dist/gateway-stub.js --name sow4-gateway-stub
-pm2 start dist/server.js --name sow4-service
+npm run phone -- customers
+npm run phone -- set-up <customer_guid> <business.json> <phone-template.json>
+npm run phone -- report <phone_guid>
+npm run phone -- chatter-on <phone_guid>
+npm run phone -- chatter-off <phone_guid>
+npm run phone -- remove <phone_guid>
+```
+
+Start/reload services in PM2:
+
+```bash
+pm2 start dist/gateway-stub.js --name sow5-gateway-stub
+pm2 start dist/server.js --name sow5-service
 pm2 save
 ```

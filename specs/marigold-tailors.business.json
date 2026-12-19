@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0.0",
+  "id": "marigold-tailors",
+  "name": "Marigold Tailors",
+  "legal_name": "Marigold Tailors (sample business)",
+  "website": "https://www.marigold-tailors.example/",
+  "summary": "Marigold Tailors is a sample business, invented for testing. It makes clothes to measure for men and women, and alters clothes bought elsewhere. Each order takes two weeks from the first fitting.",
+  "offer": {
+    "name": "Clothes made to measure",
+    "description": "A suit, dress or shirt made to the customer's own measurements, with two fittings.",
+    "first_consultation": "free",
+    "pricing": "on-request"
+  },
+  "delivery": {
+    "total_weeks": 2,
+    "steps": [
+      {
+        "id": "first-fitting",
+        "name": "First fitting",
+        "first_week": 1,
+        "last_week": 1,
+        "what_happens": "The tailor takes the measurements and the customer chooses the cloth."
+      },
+      {
+        "id": "final-fitting",
+        "name": "Final fitting",
+        "first_week": 2,
+        "last_week": 2,
+        "what_happens": "The customer tries the finished clothes on, and small changes are made the same day."
+      }
+    ]
+  },
+  "service": {
+    "channels": [
+      "phone"
+    ],
+    "human": "The tailor does every fitting in person.",
+    "runs_in": "The shop of Marigold Tailors."
+  },
+  "contact": {
+    "phone": "+1 415-555-0134",
+    "email": "hello@marigold-tailors.example",
+    "address": "12 Sample Lane, Example City, CA 94000"
+  },
+  "facts": [
+    {
+      "id": "what-we-do",
+      "title": "What Marigold Tailors does",
+      "text": "Marigold Tailors makes clothes to measure for men and women, and alters clothes bought elsewhere."
+    },
+    {
+      "id": "two-weeks",
+      "title": "Two weeks from the first fitting",
+      "text": "An order takes two weeks. The first fitting is in week 1, when the measurements are taken and the cloth is chosen. The final fitting is in week 2."
+    },
+    {
+      "id": "first-fitting",
+      "title": "The first fitting is free",
+      "text": "The first fitting at Marigold Tailors is free, and it takes thirty minutes."
+    },
+    {
+      "id": "pricing",
+      "title": "Pricing",
+      "text": "Marigold Tailors does not quote prices by telephone. The price is agreed at the first fitting."
+    },
+    {
+      "id": "opening-hours",
+      "title": "Opening hours",
+      "text": "The shop is open from Tuesday to Saturday, from 10 in the morning to 6 in the evening."
+    },
+    {
+      "id": "contact",
+      "title": "How to reach Marigold Tailors",
+      "text": "Email hello@marigold-tailors.example. Address: 12 Sample Lane, Example City, CA 94000."
+    }
+  ]
+}

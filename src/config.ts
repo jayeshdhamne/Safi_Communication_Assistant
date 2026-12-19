@@ -21,11 +21,15 @@ export interface AppConfig {
   litellmApiKey: string;
   litellmModel: string;
   n8nBookingWebhookUrl: string;
+  n8nCalendarWebhookUrl: string;
   n8nWebhookSecret: string;
   calnodeUrl: string;
+  calnodeApiKey: string;
   receptionistToolSecret: string;
   transferTargets: Record<string, string>;
   telnyxPublicKey: string;
+  operatorUserIds: string[];
+  operatorEmails: string[];
   allowMockTelephony: boolean;
 }
 
@@ -44,6 +48,14 @@ function parseTransferTargets(raw: string | undefined): Record<string, string> {
   } catch {
     return {};
   }
+}
+
+function parseCsvLower(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
 }
 
 export function loadConfig(): AppConfig {
@@ -66,11 +78,15 @@ export function loadConfig(): AppConfig {
     litellmApiKey: process.env.LITELLM_API_KEY ?? '',
     litellmModel: process.env.LITELLM_MODEL ?? 'standard',
     n8nBookingWebhookUrl: process.env.N8N_BOOKING_WEBHOOK_URL ?? 'http://127.0.0.1:5678/webhook/sow4-book-consultation',
+    n8nCalendarWebhookUrl: process.env.N8N_CALENDAR_WEBHOOK_URL ?? '',
     n8nWebhookSecret: process.env.N8N_WEBHOOK_SECRET ?? '',
     calnodeUrl: (process.env.CALNODE_URL ?? 'http://127.0.0.1:4000').replace(/\/$/, ''),
+    calnodeApiKey: process.env.CALNODE_API_KEY ?? '',
     receptionistToolSecret: process.env.RECEPTIONIST_TOOL_SECRET ?? 'dev-tool-secret',
     transferTargets: parseTransferTargets(process.env.TRANSFER_TARGETS_JSON),
     telnyxPublicKey: process.env.TELNYX_PUBLIC_KEY ?? '',
+    operatorUserIds: parseCsvLower(process.env.OPERATOR_USER_IDS),
+    operatorEmails: parseCsvLower(process.env.OPERATOR_EMAILS),
     allowMockTelephony: process.env.ALLOW_MOCK_TELEPHONY === 'true',
   };
 }

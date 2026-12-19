@@ -2,7 +2,7 @@
   "name": "safi-communication-assistant",
   "version": "1.0.0",
   "private": true,
-  "description": "Copyright 2026 Lotus AI Works LLC. Proprietary and confidential. SOW 00-04 Communication Assistant.",
+  "description": "Copyright 2026 Lotus AI Works LLC. Proprietary and confidential. SOW 00/14/01 Communication Assistant, The Phone, and Chatter.",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -14,6 +14,7 @@
     "start": "node dist/server.js",
     "start:gateway": "node dist/gateway-stub.js",
     "validate:specs": "tsx src/validate-specs.ts",
+    "phone": "tsx src/cli/phone.ts",
     "test": "vitest run"
   },
   "dependencies": {

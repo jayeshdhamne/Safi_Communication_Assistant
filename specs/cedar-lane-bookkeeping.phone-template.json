@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0.0",
+  "name": "Cedar Lane Bookkeeping telephone",
+  "business": "cedar-lane-bookkeeping",
+  "greeting": "You have reached Cedar Lane Bookkeeping. I am an AI receptionist, and I can answer questions or book a first meeting.",
+  "says_it_is_ai": true,
+  "voice": "standard",
+  "language": "en-US",
+  "knowledge": [
+    {
+      "title": "What Cedar Lane Bookkeeping does",
+      "text": "Cedar Lane Bookkeeping keeps the books of small shops and trades: invoices, payments and the monthly accounts."
+    },
+    {
+      "title": "Up to date in three weeks",
+      "text": "A new client is up to date within three weeks. Week 1 is the review of the records. Weeks 2 and 3 are the catch-up, and the first monthly accounts are sent at the end."
+    },
+    {
+      "title": "The first meeting is free",
+      "text": "The first meeting with Cedar Lane Bookkeeping is free, and it takes forty-five minutes."
+    },
+    {
+      "title": "Pricing",
+      "text": "Monthly bookkeeping costs 300 US dollars a month for a business with up to 100 invoices a month."
+    },
+    {
+      "title": "One bookkeeper for each client",
+      "text": "One named bookkeeper looks after each client and answers their questions."
+    },
+    {
+      "title": "How to reach Cedar Lane Bookkeeping",
+      "text": "Email office@cedar-lane-bookkeeping.example. Address: 40 Sample Road, Example Town, TX 78000."
+    }
+  ],
+  "calendar": {
+    "provider": "calnode",
+    "event": "first-meeting",
+    "title": "First meeting",
+    "minutes": 45,
+    "timezone": "America/Chicago"
+  },
+  "transfer_to": [
+    "bookkeeper"
+  ],
+  "outbound": {
+    "allowed": false,
+    "needs_owner_approval": true
+  },
+  "limits": {
+    "calls_per_day": 30,
+    "minutes_per_call": 8,
+    "cost_per_day_usd": 12
+  },
+  "recording": "off",
+  "number": {
+    "country": "US",
+    "area_code": null
+  },
+  "chatter": {
+    "opening": "You are writing to Cedar Lane Bookkeeping. I am an AI receptionist, and I can answer questions here.",
+    "text_only": "I can read written messages only. Please write your question, or call this number.",
+    "answers_per_day": 5
+  }
+}
