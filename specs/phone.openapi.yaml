@@ -1,0 +1,707 @@
+# Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
+# SOW 00/14/01: The Phone and Chatter. The contract for the eleven operations this SOW adds.
+openapi: 3.2.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: The Phone
+  version: 2.0.0
+  summary: Set up, read and remove one customer's Phone, and switch its Chatter on and off. The eleven operations SOW 00/14/01 adds.
+  description: |
+    Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
+
+    A Phone is one customer's AI receptionist with its own telephone number, its own calendar event and its own records.
+    The line is always in the customer's own Telnyx account, and the customer pays Telnyx for it.
+    Chatter is the same receptionist answering written messages on WhatsApp, on the Phone's own number.
+    The WhatsApp business account is the customer's own, and the customer connects it by hand.
+
+    How to use it, in order:
+    1. The customer signs in and calls `connect_account` through the form. This is the only step done by hand
+       before set-up.
+    2. An operator finds the customer with `list_accounts`, then calls `set_up_phone` with the customer's business
+       description and Phone Template.
+    3. `get_phone` shows how far the set-up has come. `get_phone_report` says exactly what was made.
+    4. The customer connects their own WhatsApp business account to the Phone's number, in Telnyx's own sign-up
+       window. `read_whatsapp_code` shows them the code that window asks for.
+    5. An operator calls `switch_chatter_on`. From then on Telnyx's reports of messages arrive at
+       `receive_message_event`, and test callers are answered. `switch_chatter_off` stops the answering.
+    6. `remove_phone` removes the Phone, and its Chatter with it.
+
+    Rules that hold for every operation:
+    - Every caller is signed in, except Telnyx at `receive_message_event`, whose report is checked by its signature.
+      The caller is taken from the sign-in token, never from the request body.
+    - A customer reads only their own Phone. An operator sets up and removes, and cannot read a customer's calls.
+    - No operation ever returns a Telnyx key. `connect_account` is the only operation that accepts one.
+    - `read_whatsapp_code` is the only operation that returns a code, and only to the customer whose Phone it is.
+    - Every refusal has the same shape (`Problem`) and names its code.
+    - `set_up_phone`, `remove_phone`, `switch_chatter_on` and `switch_chatter_off` are safe to repeat.
+servers:
+  - url: /
+    description: The Service's own fixed endpoint. This API is at the route /tools/phone.
+security:
+  - bearerAuth: []
+tags:
+  - name: Account
+    description: Connecting the customer's own Telnyx account.
+  - name: Phones
+    description: Setting up, reading and removing a customer's Phone.
+  - name: Chatter
+    description: The receptionist answering written messages on WhatsApp, on the Phone's own number.
+
+paths:
+  /tools/phone/account:
+    put:
+      tags: [Account]
+      operationId: connect_account
+      summary: Connect the customer's own Telnyx account.
+      description: >
+        Called by the customer, through the form. Never called by an AI, and never with a key typed into a conversation.
+        The Service checks the key with one read from Telnyx, then stores it in its secret store for this customer alone.
+        It also stores the telephone number of each person calls may be transferred to, and the test callers who have agreed.
+        `agrees_to_charges` must be true: set-up orders a number in this account, and Telnyx bills the customer for it
+        and for its messages.
+        Calling it again replaces what was stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectAccountRequest'
+      responses:
+        '200':
+          description: Connected. The answer never contains the key or a telephone number.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountRecord'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '422':
+          $ref: '#/components/responses/KeyRefused'
+
+  /tools/phone/accounts:
+    get:
+      tags: [Account]
+      operationId: list_accounts
+      summary: List the customers who have connected an account.
+      description: >
+        Called by an operator, to find the customer a Phone is to be set up for. It shows each connected customer's GUID,
+        when they connected, and their Phone if they have one. It never shows a key or a telephone number.
+      responses:
+        '200':
+          description: The connected customers, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [accounts]
+                properties:
+                  accounts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AccountSummary'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '403':
+          $ref: '#/components/responses/NotAllowed'
+
+  /tools/phone/phones:
+    post:
+      tags: [Phones]
+      operationId: set_up_phone
+      summary: Set up one customer's Phone from a business description and a Phone Template.
+      description: >
+        Called by an operator. It starts the nine steps of set-up and answers at once with the Phone's record.
+        Read `get_phone` until `status` is `running` or `failed`.
+        Sending the same Idempotency-Key again, with the same two files, starts nothing new. If the set-up had stopped
+        half-way, it carries on from the step that failed, and it never orders a second number.
+        The same Idempotency-Key with different files is refused with `invalid-request`.
+        If a number left by the customer's removed Phone is still in their account, set-up uses it and orders none.
+        Nothing is made and nothing is ordered when the request is refused.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetUpPhoneRequest'
+      responses:
+        '202':
+          description: Set-up has started. The record shows `status` as `making`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '200':
+          description: This Idempotency-Key was used before. The Phone's record as it stands now is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '403':
+          $ref: '#/components/responses/NotAllowed'
+        '409':
+          $ref: '#/components/responses/CannotSetUp'
+    get:
+      tags: [Phones]
+      operationId: list_phones
+      summary: List Phones.
+      description: A customer sees their own Phone. An operator sees every Phone.
+      responses:
+        '200':
+          description: The Phones the caller may see, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [phones]
+                properties:
+                  phones:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PhoneRecord'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+
+  /tools/phone/phones/{phone_guid}:
+    get:
+      tags: [Phones]
+      operationId: get_phone
+      summary: Read one Phone.
+      description: Called by that customer or by an operator. It shows the Phone's status and the step set-up has reached.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: The Phone's record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tools/phone/phones/{phone_guid}/report:
+    get:
+      tags: [Phones]
+      operationId: get_phone_report
+      summary: Read the report of what was made for one Phone.
+      description: >
+        Called by that customer or by an operator. While the Service holds the customer's key, the report is written
+        afresh from what exists at that moment. After removal it is the last report, taken during removal.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: The report.
+          content:
+            application/json:
+              schema:
+                $ref: 'phone-report.schema.json'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tools/phone/phones/{phone_guid}/removal:
+    post:
+      tags: [Phones]
+      operationId: remove_phone
+      summary: Remove one customer's Phone.
+      description: >
+        Called by an operator or by that customer. It removes the receptionist's assistant from the customer's Telnyx
+        account, removes the calendar event, and destroys the Service's copy of the customer's key, transfer numbers and
+        test callers. A Phone that never ran keeps them, so that set-up can be tried again. The number stays in the
+        customer's account with nothing on it. Chatter is switched off first, and the number stays connected to the
+        customer's WhatsApp business account until the customer disconnects it.
+        The Phone's record stays, marked `removed`. Calling it again changes nothing.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: Removed, or removed before. The record shows `status` as `removed`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SetUpRunning'
+
+  /tools/phone/phones/{phone_guid}/whatsapp-code:
+    get:
+      tags: [Chatter]
+      operationId: read_whatsapp_code
+      summary: Read the code WhatsApp sent to the Phone's number.
+      description: >
+        Called by that customer only, through the form. Never called by an AI, an operator or a command.
+        When the customer connects their WhatsApp business account, the sign-up window sends a code to the Phone's
+        number as a text message and asks the customer to type it in. The Service keeps the newest such code for ten
+        minutes, for that customer alone, and this operation shows it. After ten minutes the code is destroyed.
+        The code is never written to a log, an event, a record or a report.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: The newest code, received within the last ten minutes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WhatsAppCode'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '404':
+          $ref: '#/components/responses/NotFoundOrNoCode'
+        '409':
+          $ref: '#/components/responses/PhoneNotRunning'
+
+  /tools/phone/phones/{phone_guid}/chatter:
+    post:
+      tags: [Chatter]
+      operationId: switch_chatter_on
+      summary: Switch Chatter on for one customer's Phone.
+      description: >
+        Called by an operator. The Phone must be running, and WhatsApp must show the Phone's number as connected in the
+        customer's own account. The Service then has Telnyx send the number's WhatsApp messages to it, and marks
+        Chatter on. From then on a test caller's message is answered by the receptionist, in writing.
+        Nothing is changed when the request is refused. Calling it again changes nothing.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: Chatter is on. The record shows `chatter` as `on`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '403':
+          $ref: '#/components/responses/NotAllowed'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/CannotSwitchOn'
+
+  /tools/phone/phones/{phone_guid}/chatter/off:
+    post:
+      tags: [Chatter]
+      operationId: switch_chatter_off
+      summary: Switch Chatter off for one customer's Phone.
+      description: >
+        Called by an operator or by that customer. From then on no WhatsApp message is answered. Calls are answered as
+        before. The number stays connected to the customer's WhatsApp business account, so that Chatter can be switched
+        on again without the customer. Calling it again changes nothing.
+      parameters:
+        - $ref: '#/components/parameters/PhoneGuid'
+      responses:
+        '200':
+          description: Chatter is off. The record shows `chatter` as `off`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PhoneRecord'
+        '401':
+          $ref: '#/components/responses/NotSignedIn'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PhoneNotRunning'
+
+  /tools/phone/message-events:
+    post:
+      tags: [Chatter]
+      operationId: receive_message_event
+      summary: Receive Telnyx's report of a message to a Phone's number.
+      description: >
+        Called by Telnyx, never by a person. It carries no sign-in token. The Service checks Telnyx's signature against
+        the account of the Phone whose number the report names, and refuses a report that fails with `signature-refused`.
+        A text message is searched for a code, which is kept for ten minutes. A WhatsApp message is answered only when
+        Chatter is on, the sender is a test caller and the day's limit is not reached. Every other report is accepted
+        and changes nothing. A report received twice is acted on once.
+        The body is Telnyx's own shape, which Telnyx's documentation defines.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              description: Telnyx's report, in Telnyx's own shape.
+              type: object
+      responses:
+        '200':
+          description: The report was received. This says nothing about whether a message was answered.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [received]
+                properties:
+                  received:
+                    const: true
+        '401':
+          $ref: '#/components/responses/SignatureRefused'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The sign-in token the running Service already uses.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: A new version 7 UUID made by the caller for each new set-up. Send the same one again to repeat or finish the same set-up safely.
+      schema:
+        $ref: '#/components/schemas/Guid'
+    PhoneGuid:
+      name: phone_guid
+      in: path
+      required: true
+      description: The GUID of the Phone, as `set_up_phone` returned it.
+      schema:
+        $ref: '#/components/schemas/Guid'
+
+  responses:
+    Invalid:
+      description: The request does not match its schema, a file does not pass its schema, or a secret was found. Nothing was stored, made or ordered.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotSignedIn:
+      description: The sign-in token is missing or no longer valid.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotAllowed:
+      description: The caller is signed in but is not an operator. Nothing was changed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: No such Phone, or the caller may not see it.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    KeyRefused:
+      description: Telnyx did not accept the key. Nothing was stored.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    CannotSetUp:
+      description: The customer has not connected an account, already has a Phone that is not removed, or gave no number for a person the Template names. Nothing was made or ordered.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    SetUpRunning:
+      description: The Phone is still being made. Wait until its status is `running` or `failed`, then remove it.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PhoneNotRunning:
+      description: The Phone is not running. Nothing was changed and no code is shown.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    CannotSwitchOn:
+      description: The Phone is not running, or WhatsApp does not show its number as connected in the customer's account. Nothing was changed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFoundOrNoCode:
+      description: No such Phone, or the caller may not see it, or no code reached the Phone's number in the last ten minutes.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    SignatureRefused:
+      description: The report is not signed by the account of the Phone whose number it names. Nothing was kept and nothing was answered.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    Guid:
+      description: A standard UUID (RFC 9562), lower case. The Service makes them as version 7.
+      type: string
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+
+    Timestamp:
+      description: A moment in UTC (RFC 3339).
+      type: string
+      format: date-time
+
+    Id:
+      description: 'A short ID: lower-case words joined by hyphens.'
+      type: string
+      pattern: '^[a-z][a-z0-9]*(-[a-z0-9]+)*$'
+      maxLength: 63
+
+    Telephone:
+      description: A telephone number in international form, with no spaces.
+      type: string
+      pattern: '^\+[1-9][0-9]{6,14}$'
+
+    Step:
+      description: One of the nine steps of set-up, in order.
+      enum:
+        - check
+        - store-business
+        - register-template
+        - order-number
+        - create-receptionist
+        - assign-number
+        - make-event
+        - register-phone
+        - finish
+
+    ConnectAccountRequest:
+      type: object
+      additionalProperties: false
+      required: [api_key, agrees_to_charges, people, test_callers]
+      properties:
+        api_key:
+          description: The customer's own Telnyx key. It is stored in the secret store and never returned, logged or sent anywhere but Telnyx.
+          type: string
+          writeOnly: true
+          minLength: 10
+          maxLength: 500
+        agrees_to_charges:
+          description: The customer agrees that a number is ordered in their account, and that Telnyx bills them for it and for its messages.
+          const: true
+        people:
+          description: The people calls may be transferred to, each with the ID a Template uses and their telephone number.
+          type: array
+          minItems: 0
+          maxItems: 5
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, telephone]
+            properties:
+              id:
+                $ref: '#/components/schemas/Id'
+              telephone:
+                $ref: '#/components/schemas/Telephone'
+        test_callers:
+          description: The telephone numbers of the test callers who have agreed to call, to be called and to send messages.
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Telephone'
+
+    AccountRecord:
+      description: What the Service holds about a customer's connected account. It never contains the key or a telephone number.
+      type: object
+      additionalProperties: false
+      required: [customer_guid, connected, connected_at, people, test_callers]
+      properties:
+        customer_guid:
+          description: The GUID of the signed-in customer.
+          $ref: '#/components/schemas/Guid'
+        connected:
+          const: true
+        connected_at:
+          $ref: '#/components/schemas/Timestamp'
+        people:
+          description: The IDs of the people a number was given for.
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        test_callers:
+          description: How many test callers were given.
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    AccountSummary:
+      description: One connected customer, as an operator sees them. It never contains the key or a telephone number.
+      type: object
+      additionalProperties: false
+      required: [customer_guid, connected_at, phone_guid]
+      properties:
+        customer_guid:
+          $ref: '#/components/schemas/Guid'
+        connected_at:
+          $ref: '#/components/schemas/Timestamp'
+        phone_guid:
+          description: The customer's Phone that is not removed, or null if they have none.
+          oneOf:
+            - $ref: '#/components/schemas/Guid'
+            - type: 'null'
+
+    SetUpPhoneRequest:
+      type: object
+      additionalProperties: false
+      required: [customer_guid, business, template]
+      properties:
+        customer_guid:
+          description: The GUID of the customer the Phone is for. The customer must have connected an account.
+          $ref: '#/components/schemas/Guid'
+        business:
+          description: The customer's business description. It must pass business.schema.json.
+          $ref: 'business.schema.json'
+        template:
+          description: The customer's Phone Template. It must pass phone-template.schema.json, and its `business` must equal the business description's `id`.
+          $ref: 'phone-template.schema.json'
+
+    PhoneRecord:
+      description: One customer's Phone as the Service holds it. It never contains a key.
+      type: object
+      additionalProperties: false
+      required: [phone_guid, customer_guid, name, status, step, number, chatter, template_guid, receptionist_guid, instance_guid, made_at, removed_at, failure]
+      properties:
+        phone_guid:
+          $ref: '#/components/schemas/Guid'
+        customer_guid:
+          $ref: '#/components/schemas/Guid'
+        name:
+          description: The name in the Phone Template.
+          type: string
+          minLength: 1
+          maxLength: 80
+        status:
+          description: making - set-up is under way. running - every step is done. failed - a step failed and set-up stopped. removed - the Phone was removed.
+          enum: [making, running, failed, removed]
+        step:
+          description: The last step that was done, or null if none is done yet.
+          oneOf:
+            - $ref: '#/components/schemas/Step'
+            - type: 'null'
+        number:
+          description: The Phone's telephone number, or null until one is ordered. It is shown only to that customer and to an operator.
+          oneOf:
+            - $ref: '#/components/schemas/Telephone'
+            - type: 'null'
+        chatter:
+          description: off - WhatsApp messages are not answered. on - messages from test callers are answered.
+          enum: ['off', 'on']
+        template_guid:
+          description: The registered Phone Template, or null until it is registered.
+          oneOf:
+            - $ref: '#/components/schemas/Guid'
+            - type: 'null'
+        receptionist_guid:
+          description: The receptionist made for this Phone, or null until it is made.
+          oneOf:
+            - $ref: '#/components/schemas/Guid'
+            - type: 'null'
+        instance_guid:
+          description: The Phone's own registration as an Instance, or null until it is registered.
+          oneOf:
+            - $ref: '#/components/schemas/Guid'
+            - type: 'null'
+        made_at:
+          description: When the status became `running`, or null.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        removed_at:
+          description: When the Phone was removed, or null.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        failure:
+          description: The step that failed and one plain sentence saying why, or null.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [step, reason]
+              properties:
+                step:
+                  $ref: '#/components/schemas/Step'
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 300
+            - type: 'null'
+
+    WhatsAppCode:
+      description: The code WhatsApp sent to the Phone's number, shown once to the customer who is connecting their account.
+      type: object
+      additionalProperties: false
+      required: [code, received_at, expires_at]
+      properties:
+        code:
+          description: The digits of the code, without spaces or hyphens.
+          type: string
+          readOnly: true
+          pattern: '^[0-9]{4,8}$'
+        received_at:
+          $ref: '#/components/schemas/Timestamp'
+        expires_at:
+          description: When the Service destroys the code, ten minutes after it was received.
+          $ref: '#/components/schemas/Timestamp'
+
+    Problem:
+      description: The one shape every refusal takes (RFC 9457).
+      type: object
+      required: [type, title, status]
+      properties:
+        type:
+          description: A short code for the kind of problem.
+          enum:
+            - invalid-request
+            - file-fails-schema
+            - secret-found
+            - not-signed-in
+            - not-allowed
+            - not-found
+            - key-refused
+            - account-not-connected
+            - customer-has-phone
+            - transfer-number-missing
+            - set-up-running
+            - phone-not-running
+            - whatsapp-not-connected
+            - no-code
+            - signature-refused
+            - internal
+        title:
+          description: One plain sentence saying what was wrong.
+          type: string
+        status:
+          type: integer
+        errors:
+          description: Each place a file or the request failed, where that applies.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, message]
+            properties:
+              path:
+                description: Where the fault is, for example /template/number/country.
+                type: string
+              message:
+                type: string

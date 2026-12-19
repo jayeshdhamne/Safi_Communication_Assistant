@@ -4,10 +4,16 @@ import pg from 'pg';
 import type {
   CallRecord,
   ChangeRecord,
+  ChatterSessionRecord,
   OutboundCallRequestRecord,
+  PhoneReport,
+  PhoneTemplate,
   ReceptionistTemplate,
   StoredCallRecord,
+  StoredPhoneAccount,
+  StoredPhoneRecord,
   StoredReceptionist,
+  StoredWhatsAppCode,
   TelnyxConnectionRecord,
   TestCallerRecord,
 } from './types.js';
@@ -29,6 +35,7 @@ export interface Store {
   findActiveReceptionistByPhone(phoneNumber: string): Promise<StoredReceptionist | null>;
   findReceptionistByAssistantId(assistantId: string): Promise<StoredReceptionist | null>;
   markReceptionistSuperseded(instanceGuid: string): Promise<void>;
+  markReceptionistsByPhoneGuidInactive(phoneGuid: string): Promise<void>;
 
   createChange(rec: ChangeRecord): Promise<ChangeRecord>;
   getChange(changeGuid: string): Promise<ChangeRecord | null>;
@@ -66,10 +73,44 @@ export interface Store {
 
   getIdempotent(ownerGuid: string, operation: string, idempotencyKey: string): Promise<{ status: number; body: unknown } | null>;
   saveIdempotent(ownerGuid: string, operation: string, idempotencyKey: string, status: number, body: unknown): Promise<void>;
+
+  // SOW 00/14/01: The Phone and Chatter
+  upsertPhoneAccount(rec: StoredPhoneAccount): Promise<StoredPhoneAccount>;
+  getPhoneAccount(customerGuid: string): Promise<StoredPhoneAccount | null>;
+  listConnectedPhoneAccounts(): Promise<StoredPhoneAccount[]>;
+  destroyPhoneAccountSecrets(customerGuid: string): Promise<void>;
+
+  createPhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord>;
+  updatePhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord>;
+  getPhone(phoneGuid: string): Promise<StoredPhoneRecord | null>;
+  getPhoneByIdempotencyKey(idempotencyKey: string): Promise<StoredPhoneRecord | null>;
+  listPhones(customerGuid?: string): Promise<StoredPhoneRecord[]>;
+  findActivePhoneByCustomer(customerGuid: string): Promise<StoredPhoneRecord | null>;
+  findActivePhoneByNumber(phoneNumber: string): Promise<StoredPhoneRecord | null>;
+  findRemovedPhoneNumbersByCustomer(customerGuid: string): Promise<string[]>;
+  updatePhoneByReceptionist(params: {
+    phoneGuid: string;
+    receptionistGuid: string;
+    receptionistTemplateGuid: string;
+    telnyxAssistantId: string;
+    receptionistTemplateJson: ReceptionistTemplate;
+  }): Promise<void>;
+
+  upsertWhatsAppCode(rec: StoredWhatsAppCode): Promise<void>;
+  getWhatsAppCode(phoneGuid: string): Promise<StoredWhatsAppCode | null>;
+  deleteWhatsAppCode(phoneGuid: string): Promise<void>;
+
+  getChatterSession(phoneGuid: string, senderHash: string): Promise<ChatterSessionRecord | null>;
+  upsertChatterSession(rec: ChatterSessionRecord): Promise<ChatterSessionRecord>;
+
+  getChatterDailyCount(phoneGuid: string, localDate: string): Promise<number>;
+  incrementChatterDailyCount(phoneGuid: string, localDate: string): Promise<number>;
+
+  markMessageEventProcessed(phoneGuid: string, messageId: string): Promise<boolean>;
 }
 
-function toIso(val: Date | string | null): string | null {
-  if (val === null) return null;
+function toIso(val: Date | string | null | undefined): string | null {
+  if (val === null || val === undefined) return null;
   return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
 }
 
@@ -198,6 +239,7 @@ export class PostgresStore implements Store {
       template_guid: r.template_guid,
       parent_template_guid: r.parent_template_guid,
       owner_guid: r.owner_guid,
+      phone_guid: r.phone_guid ?? null,
       name: r.name,
       telnyx_assistant_id: r.telnyx_assistant_id,
       phone_number: r.phone_number,
@@ -212,14 +254,15 @@ export class PostgresStore implements Store {
   async createReceptionist(rec: StoredReceptionist): Promise<StoredReceptionist> {
     const res = await this.pool.query(
       `INSERT INTO receptionists
-         (instance_guid, template_guid, parent_template_guid, owner_guid, name, telnyx_assistant_id, phone_number, template_json, status, active, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         (instance_guid, template_guid, parent_template_guid, owner_guid, phone_guid, name, telnyx_assistant_id, phone_number, template_json, status, active, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        RETURNING *`,
       [
         rec.instance_guid,
         rec.template_guid,
         rec.parent_template_guid,
         rec.owner_guid,
+        rec.phone_guid ?? null,
         rec.name,
         rec.telnyx_assistant_id,
         rec.phone_number,
@@ -265,6 +308,13 @@ export class PostgresStore implements Store {
     await this.pool.query(
       `UPDATE receptionists SET status = 'superseded', active = FALSE WHERE instance_guid = $1`,
       [instanceGuid],
+    );
+  }
+
+  async markReceptionistsByPhoneGuidInactive(phoneGuid: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE receptionists SET status = 'superseded', active = FALSE WHERE phone_guid = $1`,
+      [phoneGuid],
     );
   }
 
@@ -573,6 +623,381 @@ export class PostgresStore implements Store {
       [ownerGuid, operation, idempotencyKey, status, JSON.stringify(body)],
     );
   }
+
+  // SOW 00/14/01: Phone Accounts, Phones, WhatsApp Codes, Chatter
+
+  private mapPhoneAccount(r: pg.QueryResultRow): StoredPhoneAccount {
+    return {
+      customer_guid: r.customer_guid,
+      encrypted_api_key: r.encrypted_api_key,
+      encrypted_public_key: r.encrypted_public_key,
+      encrypted_people_json: r.encrypted_people_json,
+      encrypted_test_callers_json: r.encrypted_test_callers_json,
+      people_ids: (r.people_ids ?? []) as string[],
+      test_callers_count: Number(r.test_callers_count ?? 0),
+      key_held: Boolean(r.key_held),
+      connected_at: toIso(r.connected_at)!,
+      updated_at: toIso(r.updated_at)!,
+    };
+  }
+
+  async upsertPhoneAccount(rec: StoredPhoneAccount): Promise<StoredPhoneAccount> {
+    const res = await this.pool.query(
+      `INSERT INTO phone_accounts
+         (customer_guid, encrypted_api_key, encrypted_public_key, encrypted_people_json, encrypted_test_callers_json,
+          people_ids, test_callers_count, key_held, connected_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (customer_guid) DO UPDATE SET
+         encrypted_api_key = EXCLUDED.encrypted_api_key,
+         encrypted_public_key = EXCLUDED.encrypted_public_key,
+         encrypted_people_json = EXCLUDED.encrypted_people_json,
+         encrypted_test_callers_json = EXCLUDED.encrypted_test_callers_json,
+         people_ids = EXCLUDED.people_ids,
+         test_callers_count = EXCLUDED.test_callers_count,
+         key_held = EXCLUDED.key_held,
+         connected_at = EXCLUDED.connected_at,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        rec.customer_guid,
+        rec.encrypted_api_key,
+        rec.encrypted_public_key,
+        rec.encrypted_people_json,
+        rec.encrypted_test_callers_json,
+        JSON.stringify(rec.people_ids),
+        rec.test_callers_count,
+        rec.key_held,
+        rec.connected_at,
+        rec.updated_at,
+      ],
+    );
+    return this.mapPhoneAccount(res.rows[0]);
+  }
+
+  async getPhoneAccount(customerGuid: string): Promise<StoredPhoneAccount | null> {
+    const res = await this.pool.query(`SELECT * FROM phone_accounts WHERE customer_guid = $1`, [customerGuid]);
+    return res.rows[0] ? this.mapPhoneAccount(res.rows[0]) : null;
+  }
+
+  async listConnectedPhoneAccounts(): Promise<StoredPhoneAccount[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM phone_accounts WHERE key_held = TRUE ORDER BY connected_at DESC`,
+    );
+    return res.rows.map((r) => this.mapPhoneAccount(r));
+  }
+
+  async destroyPhoneAccountSecrets(customerGuid: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE phone_accounts
+       SET encrypted_api_key = NULL,
+           encrypted_public_key = NULL,
+           encrypted_people_json = NULL,
+           encrypted_test_callers_json = NULL,
+           people_ids = '[]'::jsonb,
+           test_callers_count = 0,
+           key_held = FALSE,
+           updated_at = now()
+       WHERE customer_guid = $1`,
+      [customerGuid],
+    );
+  }
+
+  private mapPhone(r: pg.QueryResultRow): StoredPhoneRecord {
+    return {
+      phone_guid: r.phone_guid,
+      customer_guid: r.customer_guid,
+      operator_guid: r.operator_guid,
+      name: r.name,
+      business_id: r.business_id,
+      business_json: r.business_json ?? null,
+      template_json: r.template_json as PhoneTemplate,
+      receptionist_template_json: r.receptionist_template_json ?? null,
+      status: r.status,
+      step: r.step ?? null,
+      steps_json: r.steps_json ?? [],
+      failure: r.failure_json ?? null,
+      number: r.number ?? null,
+      telnyx_number_id: r.telnyx_number_id ?? null,
+      telnyx_messaging_profile_id: r.telnyx_messaging_profile_id ?? null,
+      telnyx_assistant_id: r.telnyx_assistant_id ?? null,
+      chatter: r.chatter,
+      chatter_switched_at: toIso(r.chatter_switched_at),
+      template_guid: r.template_guid ?? null,
+      receptionist_template_guid: r.receptionist_template_guid ?? null,
+      receptionist_guid: r.receptionist_guid ?? null,
+      instance_guid: r.instance_guid ?? null,
+      idempotency_key: r.idempotency_key ?? null,
+      request_sha256: r.request_sha256 ?? null,
+      last_report_json: (r.last_report_json as PhoneReport | null) ?? null,
+      made_at: toIso(r.made_at),
+      removed_at: toIso(r.removed_at),
+      created_at: toIso(r.created_at)!,
+      updated_at: toIso(r.updated_at)!,
+    };
+  }
+
+  async createPhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO phones
+         (phone_guid, customer_guid, operator_guid, name, business_id, business_json, template_json,
+          receptionist_template_json, status, step, steps_json, failure_json, number, telnyx_number_id,
+          telnyx_messaging_profile_id, telnyx_assistant_id, chatter, chatter_switched_at, template_guid,
+          receptionist_template_guid, receptionist_guid, instance_guid, idempotency_key, request_sha256,
+          last_report_json, made_at, removed_at, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+       RETURNING *`,
+      [
+        rec.phone_guid,
+        rec.customer_guid,
+        rec.operator_guid,
+        rec.name,
+        rec.business_id,
+        rec.business_json ? JSON.stringify(rec.business_json) : null,
+        JSON.stringify(rec.template_json),
+        rec.receptionist_template_json ? JSON.stringify(rec.receptionist_template_json) : null,
+        rec.status,
+        rec.step,
+        JSON.stringify(rec.steps_json),
+        rec.failure ? JSON.stringify(rec.failure) : null,
+        rec.number,
+        rec.telnyx_number_id,
+        rec.telnyx_messaging_profile_id,
+        rec.telnyx_assistant_id,
+        rec.chatter,
+        rec.chatter_switched_at,
+        rec.template_guid,
+        rec.receptionist_template_guid,
+        rec.receptionist_guid,
+        rec.instance_guid,
+        rec.idempotency_key,
+        rec.request_sha256,
+        rec.last_report_json ? JSON.stringify(rec.last_report_json) : null,
+        rec.made_at,
+        rec.removed_at,
+        rec.created_at,
+        rec.updated_at,
+      ],
+    );
+    return this.mapPhone(res.rows[0]);
+  }
+
+  async updatePhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord> {
+    const res = await this.pool.query(
+      `UPDATE phones SET
+         business_json = $2,
+         template_json = $3,
+         receptionist_template_json = $4,
+         status = $5,
+         step = $6,
+         steps_json = $7,
+         failure_json = $8,
+         number = $9,
+         telnyx_number_id = $10,
+         telnyx_messaging_profile_id = $11,
+         telnyx_assistant_id = $12,
+         chatter = $13,
+         chatter_switched_at = $14,
+         template_guid = $15,
+         receptionist_template_guid = $16,
+         receptionist_guid = $17,
+         instance_guid = $18,
+         last_report_json = $19,
+         made_at = $20,
+         removed_at = $21,
+         updated_at = $22
+       WHERE phone_guid = $1
+       RETURNING *`,
+      [
+        rec.phone_guid,
+        rec.business_json ? JSON.stringify(rec.business_json) : null,
+        JSON.stringify(rec.template_json),
+        rec.receptionist_template_json ? JSON.stringify(rec.receptionist_template_json) : null,
+        rec.status,
+        rec.step,
+        JSON.stringify(rec.steps_json),
+        rec.failure ? JSON.stringify(rec.failure) : null,
+        rec.number,
+        rec.telnyx_number_id,
+        rec.telnyx_messaging_profile_id,
+        rec.telnyx_assistant_id,
+        rec.chatter,
+        rec.chatter_switched_at,
+        rec.template_guid,
+        rec.receptionist_template_guid,
+        rec.receptionist_guid,
+        rec.instance_guid,
+        rec.last_report_json ? JSON.stringify(rec.last_report_json) : null,
+        rec.made_at,
+        rec.removed_at,
+        new Date().toISOString(),
+      ],
+    );
+    return this.mapPhone(res.rows[0]);
+  }
+
+  async getPhone(phoneGuid: string): Promise<StoredPhoneRecord | null> {
+    const res = await this.pool.query(`SELECT * FROM phones WHERE phone_guid = $1`, [phoneGuid]);
+    return res.rows[0] ? this.mapPhone(res.rows[0]) : null;
+  }
+
+  async getPhoneByIdempotencyKey(idempotencyKey: string): Promise<StoredPhoneRecord | null> {
+    const res = await this.pool.query(`SELECT * FROM phones WHERE idempotency_key = $1`, [idempotencyKey]);
+    return res.rows[0] ? this.mapPhone(res.rows[0]) : null;
+  }
+
+  async listPhones(customerGuid?: string): Promise<StoredPhoneRecord[]> {
+    const res = customerGuid
+      ? await this.pool.query(`SELECT * FROM phones WHERE customer_guid = $1 ORDER BY created_at DESC`, [customerGuid])
+      : await this.pool.query(`SELECT * FROM phones ORDER BY created_at DESC`);
+    return res.rows.map((r) => this.mapPhone(r));
+  }
+
+  async findActivePhoneByCustomer(customerGuid: string): Promise<StoredPhoneRecord | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM phones WHERE customer_guid = $1 AND status <> 'removed' ORDER BY created_at DESC LIMIT 1`,
+      [customerGuid],
+    );
+    return res.rows[0] ? this.mapPhone(res.rows[0]) : null;
+  }
+
+  async findActivePhoneByNumber(phoneNumber: string): Promise<StoredPhoneRecord | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM phones WHERE number = $1 AND status <> 'removed' ORDER BY created_at DESC LIMIT 1`,
+      [phoneNumber],
+    );
+    return res.rows[0] ? this.mapPhone(res.rows[0]) : null;
+  }
+
+  async findRemovedPhoneNumbersByCustomer(customerGuid: string): Promise<string[]> {
+    const res = await this.pool.query(
+      `SELECT DISTINCT number FROM phones WHERE customer_guid = $1 AND status = 'removed' AND number IS NOT NULL`,
+      [customerGuid],
+    );
+    return res.rows.map((r) => String(r.number));
+  }
+
+  async updatePhoneByReceptionist(params: {
+    phoneGuid: string;
+    receptionistGuid: string;
+    receptionistTemplateGuid: string;
+    telnyxAssistantId: string;
+    receptionistTemplateJson: ReceptionistTemplate;
+  }): Promise<void> {
+    await this.pool.query(
+      `UPDATE phones
+       SET receptionist_guid = $2,
+           receptionist_template_guid = $3,
+           telnyx_assistant_id = $4,
+           receptionist_template_json = $5,
+           updated_at = now()
+       WHERE phone_guid = $1`,
+      [
+        params.phoneGuid,
+        params.receptionistGuid,
+        params.receptionistTemplateGuid,
+        params.telnyxAssistantId,
+        JSON.stringify(params.receptionistTemplateJson),
+      ],
+    );
+  }
+
+  async upsertWhatsAppCode(rec: StoredWhatsAppCode): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO whatsapp_codes (phone_guid, customer_guid, encrypted_code, received_at, expires_at)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (phone_guid) DO UPDATE SET
+         encrypted_code = EXCLUDED.encrypted_code,
+         received_at = EXCLUDED.received_at,
+         expires_at = EXCLUDED.expires_at`,
+      [rec.phone_guid, rec.customer_guid, rec.encrypted_code, rec.received_at, rec.expires_at],
+    );
+  }
+
+  async getWhatsAppCode(phoneGuid: string): Promise<StoredWhatsAppCode | null> {
+    const res = await this.pool.query(`SELECT * FROM whatsapp_codes WHERE phone_guid = $1`, [phoneGuid]);
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      phone_guid: r.phone_guid,
+      customer_guid: r.customer_guid,
+      encrypted_code: r.encrypted_code,
+      received_at: toIso(r.received_at)!,
+      expires_at: toIso(r.expires_at)!,
+    };
+  }
+
+  async deleteWhatsAppCode(phoneGuid: string): Promise<void> {
+    await this.pool.query(`DELETE FROM whatsapp_codes WHERE phone_guid = $1`, [phoneGuid]);
+  }
+
+  async getChatterSession(phoneGuid: string, senderHash: string): Promise<ChatterSessionRecord | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM chatter_sessions WHERE phone_guid = $1 AND sender_hash = $2`,
+      [phoneGuid, senderHash],
+    );
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    return {
+      session_guid: r.session_guid,
+      phone_guid: r.phone_guid,
+      sender_hash: r.sender_hash,
+      telnyx_conversation_id: r.telnyx_conversation_id,
+      last_message_at: toIso(r.last_message_at)!,
+      created_at: toIso(r.created_at)!,
+    };
+  }
+
+  async upsertChatterSession(rec: ChatterSessionRecord): Promise<ChatterSessionRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO chatter_sessions (session_guid, phone_guid, sender_hash, telnyx_conversation_id, last_message_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (phone_guid, sender_hash) DO UPDATE SET
+         telnyx_conversation_id = EXCLUDED.telnyx_conversation_id,
+         last_message_at = EXCLUDED.last_message_at
+       RETURNING *`,
+      [rec.session_guid, rec.phone_guid, rec.sender_hash, rec.telnyx_conversation_id, rec.last_message_at, rec.created_at],
+    );
+    const r = res.rows[0];
+    return {
+      session_guid: r.session_guid,
+      phone_guid: r.phone_guid,
+      sender_hash: r.sender_hash,
+      telnyx_conversation_id: r.telnyx_conversation_id,
+      last_message_at: toIso(r.last_message_at)!,
+      created_at: toIso(r.created_at)!,
+    };
+  }
+
+  async getChatterDailyCount(phoneGuid: string, localDate: string): Promise<number> {
+    const res = await this.pool.query(
+      `SELECT answer_count FROM chatter_daily_counts WHERE phone_guid = $1 AND local_date = $2`,
+      [phoneGuid, localDate],
+    );
+    return res.rows.length > 0 ? Number(res.rows[0].answer_count) : 0;
+  }
+
+  async incrementChatterDailyCount(phoneGuid: string, localDate: string): Promise<number> {
+    const res = await this.pool.query(
+      `INSERT INTO chatter_daily_counts (phone_guid, local_date, answer_count)
+       VALUES ($1, $2, 1)
+       ON CONFLICT (phone_guid, local_date) DO UPDATE SET
+         answer_count = chatter_daily_counts.answer_count + 1
+       RETURNING answer_count`,
+      [phoneGuid, localDate],
+    );
+    return Number(res.rows[0].answer_count);
+  }
+
+  async markMessageEventProcessed(phoneGuid: string, messageId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `INSERT INTO processed_message_events (phone_guid, message_id)
+       VALUES ($1, $2)
+       ON CONFLICT (phone_guid, message_id) DO NOTHING
+       RETURNING message_id`,
+      [phoneGuid, messageId],
+    );
+    return res.rows.length > 0;
+  }
 }
 
 export class MemoryStore implements Store {
@@ -583,6 +1008,12 @@ export class MemoryStore implements Store {
   private readonly outbound = new Map<string, OutboundCallRequestRecord>();
   private readonly calls = new Map<string, StoredCallRecord>();
   private readonly idempotency = new Map<string, { status: number; body: unknown }>();
+  private readonly phoneAccounts = new Map<string, StoredPhoneAccount>();
+  private readonly phones = new Map<string, StoredPhoneRecord>();
+  private readonly whatsappCodes = new Map<string, StoredWhatsAppCode>();
+  private readonly chatterSessions = new Map<string, ChatterSessionRecord>();
+  private readonly chatterDailyCounts = new Map<string, number>();
+  private readonly processedMessages = new Set<string>();
 
   async upsertTelnyxConnection(rec: TelnyxConnectionRecord): Promise<TelnyxConnectionRecord> {
     const prev = this.connections.get(rec.owner_guid);
@@ -670,6 +1101,15 @@ export class MemoryStore implements Store {
     if (r) {
       r.status = 'superseded';
       r.active = false;
+    }
+  }
+
+  async markReceptionistsByPhoneGuidInactive(phoneGuid: string): Promise<void> {
+    for (const r of this.receptionists.values()) {
+      if (r.phone_guid === phoneGuid) {
+        r.status = 'superseded';
+        r.active = false;
+      }
     }
   }
 
@@ -821,5 +1261,147 @@ export class MemoryStore implements Store {
     if (!this.idempotency.has(key)) {
       this.idempotency.set(key, { status, body: structuredClone(body) });
     }
+  }
+
+  async upsertPhoneAccount(rec: StoredPhoneAccount): Promise<StoredPhoneAccount> {
+    this.phoneAccounts.set(rec.customer_guid, structuredClone(rec));
+    return structuredClone(rec);
+  }
+
+  async getPhoneAccount(customerGuid: string): Promise<StoredPhoneAccount | null> {
+    const rec = this.phoneAccounts.get(customerGuid);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async listConnectedPhoneAccounts(): Promise<StoredPhoneAccount[]> {
+    return [...this.phoneAccounts.values()]
+      .filter((a) => a.key_held)
+      .sort((a, b) => b.connected_at.localeCompare(a.connected_at))
+      .map((a) => structuredClone(a));
+  }
+
+  async destroyPhoneAccountSecrets(customerGuid: string): Promise<void> {
+    const rec = this.phoneAccounts.get(customerGuid);
+    if (!rec) return;
+    rec.encrypted_api_key = null;
+    rec.encrypted_public_key = null;
+    rec.encrypted_people_json = null;
+    rec.encrypted_test_callers_json = null;
+    rec.people_ids = [];
+    rec.test_callers_count = 0;
+    rec.key_held = false;
+    rec.updated_at = new Date().toISOString();
+  }
+
+  async createPhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord> {
+    this.phones.set(rec.phone_guid, structuredClone(rec));
+    return structuredClone(rec);
+  }
+
+  async updatePhone(rec: StoredPhoneRecord): Promise<StoredPhoneRecord> {
+    const copy = structuredClone(rec);
+    copy.updated_at = new Date().toISOString();
+    this.phones.set(copy.phone_guid, copy);
+    return structuredClone(copy);
+  }
+
+  async getPhone(phoneGuid: string): Promise<StoredPhoneRecord | null> {
+    const p = this.phones.get(phoneGuid);
+    return p ? structuredClone(p) : null;
+  }
+
+  async getPhoneByIdempotencyKey(idempotencyKey: string): Promise<StoredPhoneRecord | null> {
+    for (const p of this.phones.values()) {
+      if (p.idempotency_key === idempotencyKey) return structuredClone(p);
+    }
+    return null;
+  }
+
+  async listPhones(customerGuid?: string): Promise<StoredPhoneRecord[]> {
+    return [...this.phones.values()]
+      .filter((p) => !customerGuid || p.customer_guid === customerGuid)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((p) => structuredClone(p));
+  }
+
+  async findActivePhoneByCustomer(customerGuid: string): Promise<StoredPhoneRecord | null> {
+    const list = [...this.phones.values()]
+      .filter((p) => p.customer_guid === customerGuid && p.status !== 'removed')
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return list[0] ? structuredClone(list[0]) : null;
+  }
+
+  async findActivePhoneByNumber(phoneNumber: string): Promise<StoredPhoneRecord | null> {
+    for (const p of this.phones.values()) {
+      if (p.number === phoneNumber && p.status !== 'removed') return structuredClone(p);
+    }
+    return null;
+  }
+
+  async findRemovedPhoneNumbersByCustomer(customerGuid: string): Promise<string[]> {
+    const nums = new Set<string>();
+    for (const p of this.phones.values()) {
+      if (p.customer_guid === customerGuid && p.status === 'removed' && p.number) {
+        nums.add(p.number);
+      }
+    }
+    return [...nums];
+  }
+
+  async updatePhoneByReceptionist(params: {
+    phoneGuid: string;
+    receptionistGuid: string;
+    receptionistTemplateGuid: string;
+    telnyxAssistantId: string;
+    receptionistTemplateJson: ReceptionistTemplate;
+  }): Promise<void> {
+    const p = this.phones.get(params.phoneGuid);
+    if (!p) return;
+    p.receptionist_guid = params.receptionistGuid;
+    p.receptionist_template_guid = params.receptionistTemplateGuid;
+    p.telnyx_assistant_id = params.telnyxAssistantId;
+    p.receptionist_template_json = structuredClone(params.receptionistTemplateJson);
+    p.updated_at = new Date().toISOString();
+  }
+
+  async upsertWhatsAppCode(rec: StoredWhatsAppCode): Promise<void> {
+    this.whatsappCodes.set(rec.phone_guid, structuredClone(rec));
+  }
+
+  async getWhatsAppCode(phoneGuid: string): Promise<StoredWhatsAppCode | null> {
+    const c = this.whatsappCodes.get(phoneGuid);
+    return c ? structuredClone(c) : null;
+  }
+
+  async deleteWhatsAppCode(phoneGuid: string): Promise<void> {
+    this.whatsappCodes.delete(phoneGuid);
+  }
+
+  async getChatterSession(phoneGuid: string, senderHash: string): Promise<ChatterSessionRecord | null> {
+    const s = this.chatterSessions.get(`${phoneGuid}:${senderHash}`);
+    return s ? structuredClone(s) : null;
+  }
+
+  async upsertChatterSession(rec: ChatterSessionRecord): Promise<ChatterSessionRecord> {
+    this.chatterSessions.set(`${rec.phone_guid}:${rec.sender_hash}`, structuredClone(rec));
+    return structuredClone(rec);
+  }
+
+  async getChatterDailyCount(phoneGuid: string, localDate: string): Promise<number> {
+    return this.chatterDailyCounts.get(`${phoneGuid}:${localDate}`) ?? 0;
+  }
+
+  async incrementChatterDailyCount(phoneGuid: string, localDate: string): Promise<number> {
+    const k = `${phoneGuid}:${localDate}`;
+    const next = (this.chatterDailyCounts.get(k) ?? 0) + 1;
+    this.chatterDailyCounts.set(k, next);
+    return next;
+  }
+
+  async markMessageEventProcessed(phoneGuid: string, messageId: string): Promise<boolean> {
+    const k = `${phoneGuid}:${messageId}`;
+    if (this.processedMessages.has(k)) return false;
+    this.processedMessages.add(k);
+    return true;
   }
 }

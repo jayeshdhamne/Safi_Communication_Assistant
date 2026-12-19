@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://safi.ai/schemas/00/phone-template/1.0.0/phone-template.schema.json",
+  "$comment": "Copyright 2026 Lotus AI Works LLC. Proprietary and confidential. SOW 00/14/01: The Phone and Chatter.",
+  "title": "Phone Template",
+  "description": "Everything needed to set up one customer's Phone: the thirteen fields of the Receptionist Template of SOW 00-04, with `number` and `chatter` added and two keys added to `calendar`. Every field is required and unknown fields are refused. A Template never contains a secret, a password, a key, a code, the number of the line or a person's private details.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "name",
+    "business",
+    "greeting",
+    "says_it_is_ai",
+    "voice",
+    "language",
+    "knowledge",
+    "calendar",
+    "transfer_to",
+    "outbound",
+    "limits",
+    "recording",
+    "number",
+    "chatter"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Version of this schema the Template was written for.",
+      "const": "1.0.0"
+    },
+    "name": {
+      "description": "Name shown to people.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "business": {
+      "description": "ID of the customer's business. It must equal `id` in the customer's business description.",
+      "$ref": "#/$defs/id"
+    },
+    "greeting": {
+      "description": "The first thing the receptionist says. It must say it is an AI.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300
+    },
+    "says_it_is_ai": {
+      "const": true
+    },
+    "voice": {
+      "description": "ID of a voice in the Service's configuration.",
+      "$ref": "#/$defs/id"
+    },
+    "language": {
+      "type": "string",
+      "pattern": "^[a-z]{2}-[A-Z]{2}$"
+    },
+    "knowledge": {
+      "description": "What the receptionist knows about the business.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "text"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          }
+        }
+      }
+    },
+    "calendar": {
+      "description": "The one calendar event the receptionist may book into. Set-up makes it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "event",
+        "title",
+        "minutes",
+        "timezone"
+      ],
+      "properties": {
+        "provider": {
+          "const": "calnode"
+        },
+        "event": {
+          "description": "ID of the event.",
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "description": "The event's name, as a person booking sees it. The Receptionist Template does not carry it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "minutes": {
+          "description": "Length of one booking, in minutes. The Receptionist Template does not carry it.",
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 240
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "transfer_to": {
+      "description": "IDs of the people the receptionist may transfer a caller to. Their numbers are given by the customer in the form, never here.",
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 5,
+      "items": {
+        "$ref": "#/$defs/id"
+      },
+      "uniqueItems": true
+    },
+    "outbound": {
+      "description": "Whether the receptionist may place calls. Every outbound call needs the owner's approval.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowed",
+        "needs_owner_approval"
+      ],
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "needs_owner_approval": {
+          "const": true
+        }
+      }
+    },
+    "limits": {
+      "description": "Limits on calls.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calls_per_day",
+        "minutes_per_call",
+        "cost_per_day_usd"
+      ],
+      "properties": {
+        "calls_per_day": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "minutes_per_call": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "cost_per_day_usd": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      }
+    },
+    "recording": {
+      "description": "Calls are not recorded.",
+      "const": "off"
+    },
+    "number": {
+      "description": "Where the Phone's number should be. Set-up orders one local number with voice and text messages there, in the customer's own Telnyx account. The number itself is never written in a Template.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "country",
+        "area_code"
+      ],
+      "properties": {
+        "country": {
+          "description": "The country, as two capital letters (ISO 3166-1), for example US.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}$"
+        },
+        "area_code": {
+          "description": "The area code without the country code, for example 408, or null for any area in the country.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9]{2,5}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "chatter": {
+      "description": "How the receptionist answers written messages on WhatsApp, on the Phone's own number. It answers only after an operator switches Chatter on, and only test callers. The Receptionist Template does not carry it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "opening",
+        "text_only",
+        "answers_per_day"
+      ],
+      "properties": {
+        "opening": {
+          "description": "The first thing sent in every chat, before the first answer. It must say it is an AI.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "text_only": {
+          "description": "What is sent in answer to a message that is not text, such as a photo or a voice note.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "answers_per_day": {
+          "description": "The most messages answered in one day. A day runs from midnight to midnight in `calendar.timezone`. The opening is not counted.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "description": "A short ID: lower-case words joined by hyphens.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 63
+    }
+  }
+}

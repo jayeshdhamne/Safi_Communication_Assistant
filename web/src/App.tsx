@@ -53,6 +53,61 @@ interface TestCallerItem {
   phone_number: string;
 }
 
+interface MeInfo {
+  user_guid: string;
+  email: string | null;
+  is_operator: boolean;
+}
+
+interface AccountRecordItem {
+  customer_guid: string;
+  connected: boolean;
+  connected_at: string;
+  people: string[];
+  test_callers: number;
+}
+
+interface AccountSummaryItem {
+  customer_guid: string;
+  connected_at: string;
+  phone_guid: string | null;
+}
+
+interface PhoneRecordItem {
+  phone_guid: string;
+  customer_guid: string;
+  name: string;
+  status: 'making' | 'running' | 'failed' | 'removed';
+  step: string | null;
+  number: string | null;
+  chatter: 'off' | 'on';
+  template_guid: string | null;
+  receptionist_guid: string | null;
+  instance_guid: string | null;
+  made_at: string | null;
+  removed_at: string | null;
+  failure: { step: string; reason: string } | null;
+}
+
+interface WhatsAppCodeItem {
+  code: string;
+  received_at: string;
+  expires_at: string;
+}
+
+interface PhoneReportItem {
+  phone_guid: string;
+  customer_guid: string;
+  name: string;
+  status: string;
+  number: string | null;
+  whatsapp_connected: boolean;
+  chatter: 'off' | 'on';
+  calnode_event: string | null;
+  telnyx_assistant_id: string | null;
+  checks: Record<string, boolean>;
+}
+
 const SESSION_IDLE_TIMEOUT_MS = 8 * 60 * 60 * 1000;
 const ACTIVITY_STORAGE_KEY = 'sow4_last_activity_at';
 
@@ -186,6 +241,20 @@ export default function App() {
   const [actionIsError, setActionIsError] = useState<boolean>(false);
   const [busyGuid, setBusyGuid] = useState<string | null>(null);
 
+  const [sidebarTab, setSidebarTab] = useState<'phone' | 'workshop'>('phone');
+  const [meInfo, setMeInfo] = useState<MeInfo | null>(null);
+  const [accountApiKey, setAccountApiKey] = useState<string>('');
+  const [agreesToCharges, setAgreesToCharges] = useState<boolean>(false);
+  const [accountPeopleRows, setAccountPeopleRows] = useState<Array<{ id: string; telephone: string }>>([]);
+  const [accountTestCallersText, setAccountTestCallersText] = useState<string>('');
+  const [accountRecord, setAccountRecord] = useState<AccountRecordItem | null>(null);
+  const [accountSaveMsg, setAccountSaveMsg] = useState<string>('');
+  const [operatorAccounts, setOperatorAccounts] = useState<AccountSummaryItem[]>([]);
+  const [phones, setPhones] = useState<PhoneRecordItem[]>([]);
+  const [phoneReports, setPhoneReports] = useState<Record<string, PhoneReportItem>>({});
+  const [whatsappCodes, setWhatsappCodes] = useState<Record<string, WhatsAppCodeItem | null>>({});
+  const [whatsappCodeStatus, setWhatsappCodeStatus] = useState<Record<string, string>>({});
+
   const expireSession = useCallback(
     async (reason = 'Session expired. Please sign in again.') => {
       sessionStorage.removeItem(ACTIVITY_STORAGE_KEY);
@@ -290,13 +359,23 @@ export default function App() {
       return;
     }
     try {
-      const [recRes, chgRes, outRes, callRes, tcRes] = await Promise.all([
+      const [meRes, phonesRes, recRes, chgRes, outRes, callRes, tcRes] = await Promise.all([
+        apiJson<MeInfo>('/v1/me', token),
+        apiJson<{ phones: PhoneRecordItem[] }>('/tools/phone/phones', token),
         apiJson<{ receptionists: Receptionist[] }>('/v1/receptionists', token),
         apiJson<{ changes: ChangeItem[] }>('/v1/changes', token),
         apiJson<{ requests: OutboundItem[] }>('/v1/outbound-calls', token),
         apiJson<{ calls: CallItem[] }>('/v1/calls', token),
         apiJson<{ test_callers: TestCallerItem[] }>('/v1/test-callers', token),
       ]);
+      setMeInfo(meRes);
+      setPhones(phonesRes.phones);
+      if (meRes.is_operator) {
+        const acctRes = await apiJson<{ accounts: AccountSummaryItem[] }>('/tools/phone/accounts', token);
+        setOperatorAccounts(acctRes.accounts);
+      } else {
+        setOperatorAccounts([]);
+      }
       setReceptionists(recRes.receptionists);
       setChanges(chgRes.changes);
       setOutboundRequests(outRes.requests);
@@ -471,12 +550,130 @@ export default function App() {
     }
   };
 
+  const handleConnectAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAccountSaveMsg('');
+    setActionMsg('');
+    try {
+      const callers = accountTestCallersText
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const people = accountPeopleRows
+        .map((row) => ({ id: row.id.trim(), telephone: row.telephone.trim() }))
+        .filter((row) => row.id.length > 0 || row.telephone.length > 0);
+      const rec = await apiJson<AccountRecordItem>('/tools/phone/account', token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          api_key: accountApiKey,
+          agrees_to_charges: agreesToCharges,
+          people,
+          test_callers: callers,
+        }),
+      });
+      setAccountApiKey('');
+      setAccountRecord(rec);
+      setAccountSaveMsg(
+        `Account connected at ${rec.connected_at} (${rec.test_callers} test caller(s), ${rec.people.length} transfer target(s)).`,
+      );
+      await refreshAll();
+    } catch (err) {
+      handleActionError(err);
+    }
+  };
+
+  const handleReadWhatsAppCode = async (phoneGuid: string) => {
+    if (meInfo?.is_operator) return;
+    setWhatsappCodeStatus((prev) => ({ ...prev, [phoneGuid]: 'Checking...' }));
+    try {
+      const res = await apiJson<WhatsAppCodeItem>(`/tools/phone/phones/${phoneGuid}/whatsapp-code`, token);
+      setWhatsappCodes((prev) => ({ ...prev, [phoneGuid]: res }));
+      setWhatsappCodeStatus((prev) => ({ ...prev, [phoneGuid]: `Expires at ${res.expires_at}` }));
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        void expireSession('Session expired. Please sign in again.');
+        return;
+      }
+      setWhatsappCodes((prev) => ({ ...prev, [phoneGuid]: null }));
+      setWhatsappCodeStatus((prev) => ({ ...prev, [phoneGuid]: (err as Error).message }));
+    }
+  };
+
+  const handleLoadPhoneReport = async (phoneGuid: string) => {
+    setActionMsg('');
+    try {
+      const rep = await apiJson<PhoneReportItem>(`/tools/phone/phones/${phoneGuid}/report`, token);
+      setPhoneReports((prev) => ({ ...prev, [phoneGuid]: rep }));
+    } catch (err) {
+      handleActionError(err);
+    }
+  };
+
+  const handleSwitchChatterOn = async (phoneGuid: string) => {
+    if (busyGuid) return;
+    setBusyGuid(phoneGuid);
+    setActionMsg('');
+    try {
+      await apiJson<PhoneRecordItem>(`/tools/phone/phones/${phoneGuid}/chatter`, token, { method: 'POST' });
+      setActionIsError(false);
+      setActionMsg('Chatter switched ON.');
+      await refreshAll();
+      await handleLoadPhoneReport(phoneGuid);
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusyGuid(null);
+    }
+  };
+
+  const handleSwitchChatterOff = async (phoneGuid: string) => {
+    if (busyGuid) return;
+    setBusyGuid(phoneGuid);
+    setActionMsg('');
+    try {
+      await apiJson<PhoneRecordItem>(`/tools/phone/phones/${phoneGuid}/chatter/off`, token, { method: 'POST' });
+      setActionIsError(false);
+      setActionMsg('Chatter switched OFF.');
+      await refreshAll();
+      await handleLoadPhoneReport(phoneGuid);
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusyGuid(null);
+    }
+  };
+
+  const handleRemovePhone = async (phoneGuid: string) => {
+    if (busyGuid) return;
+    if (!window.confirm('Remove this Phone? Calls and Chatter will stop, and your secrets will be erased if it ran.')) {
+      return;
+    }
+    setBusyGuid(phoneGuid);
+    setActionMsg('');
+    try {
+      await apiJson<PhoneRecordItem>(`/tools/phone/phones/${phoneGuid}/removal`, token, { method: 'POST' });
+      setActionIsError(false);
+      setActionMsg('Phone removed.');
+      await refreshAll();
+      await handleLoadPhoneReport(phoneGuid);
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      setBusyGuid(null);
+    }
+  };
+
   return (
     <>
       <div className="topbar">
         <h1>Lotus AI Works — Communication Assistant Workshop</h1>
         {token ? (
           <div className="row">
+            {meInfo ? (
+              <span className={`badge ${meInfo.is_operator ? 'warn' : 'ok'}`}>
+                {meInfo.is_operator ? 'Operator' : 'Customer'}
+              </span>
+            ) : null}
             <span className="mono">{ownerEmail}</span>
             <button className="secondary" onClick={() => void refreshAll(true)}>Refresh</button>
             <button className="secondary" onClick={handleSignOut}>Sign out</button>
@@ -486,7 +683,7 @@ export default function App() {
 
       {!token ? (
         <div style={{ maxWidth: 380, margin: '64px auto' }} className="card">
-          <h2>Owner Sign-In</h2>
+          <h2>Sign-In</h2>
           <form onSubmit={handleSignIn}>
             <div className="field">
               <label>Email</label>
@@ -504,6 +701,291 @@ export default function App() {
         <div className="layout">
           <div className="sidebar">
             {actionMsg ? <div className={`card ${actionIsError ? 'status-err' : 'status-ok'}`}>{actionMsg}</div> : null}
+
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab ${sidebarTab === 'phone' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('phone')}
+              >
+                Phone &amp; Chatter
+              </button>
+              <button
+                type="button"
+                className={`tab ${sidebarTab === 'workshop' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('workshop')}
+              >
+                Workshop (SOW 00-04)
+              </button>
+            </div>
+
+            {sidebarTab === 'phone' ? (
+              <>
+                {meInfo ? (
+                  <div className="card">
+                    <h2>Signed-In Account</h2>
+                    <div className="mono">GUID: {meInfo.user_guid}</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                      Role: {meInfo.is_operator ? 'Operator (can set up, view reports, switch Chatter on/off)' : 'Customer'}
+                    </div>
+                  </div>
+                ) : null}
+
+                {!meInfo?.is_operator ? (
+                  <div className="card">
+                    <h2>1. Connect Your Telnyx Account</h2>
+                    <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 0 }}>
+                      Your key is stored in the service secret store and never logged or sent into chat.
+                    </p>
+                    <form onSubmit={handleConnectAccount}>
+                      <div className="field">
+                        <label>Telnyx API v2 Key</label>
+                        <input
+                          type="password"
+                          value={accountApiKey}
+                          onChange={(e) => setAccountApiKey(e.target.value)}
+                          placeholder="KEY..."
+                          required
+                        />
+                      </div>
+
+                      <div className="field">
+                        <label>Agreed Test Callers (+E.164, comma or newline separated, 1–20)</label>
+                        <textarea
+                          rows={2}
+                          value={accountTestCallersText}
+                          onChange={(e) => setAccountTestCallersText(e.target.value)}
+                          placeholder="+14155550101, +14155550102"
+                          required
+                        />
+                      </div>
+
+                      <div className="field">
+                        <div className="row" style={{ justifyContent: 'space-between' }}>
+                          <label>Transfer People (IDs &amp; numbers, 0–5)</label>
+                          <button
+                            type="button"
+                            className="secondary"
+                            style={{ padding: '4px 8px', fontSize: 11 }}
+                            disabled={accountPeopleRows.length >= 5}
+                            onClick={() => setAccountPeopleRows((rows) => [...rows, { id: '', telephone: '' }])}
+                          >
+                            + Add Person
+                          </button>
+                        </div>
+                        {accountPeopleRows.map((row, idx) => (
+                          <div key={idx} className="row" style={{ marginTop: 4 }}>
+                            <input
+                              placeholder="id (e.g. owner)"
+                              value={row.id}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAccountPeopleRows((rows) => rows.map((r, i) => (i === idx ? { ...r, id: val } : r)));
+                              }}
+                            />
+                            <input
+                              placeholder="+1..."
+                              value={row.telephone}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAccountPeopleRows((rows) =>
+                                  rows.map((r, i) => (i === idx ? { ...r, telephone: val } : r)),
+                                );
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="danger"
+                              style={{ padding: '4px 8px', fontSize: 11 }}
+                              onClick={() => setAccountPeopleRows((rows) => rows.filter((_, i) => i !== idx))}
+                            >
+                              X
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={agreesToCharges}
+                          onChange={(e) => setAgreesToCharges(e.target.checked)}
+                          required
+                        />
+                        <span>
+                          I agree that Phone set-up orders a telephone number in my Telnyx account, and Telnyx bills me
+                          for the number and its messages.
+                        </span>
+                      </label>
+
+                      <button type="submit">Save Connected Account</button>
+                      {accountSaveMsg ? <p className="status-ok">{accountSaveMsg}</p> : null}
+                      {accountRecord ? (
+                        <div className="mono" style={{ marginTop: 6 }}>
+                          Transfer IDs: {accountRecord.people.join(', ') || '(none)'} · Callers:{' '}
+                          {accountRecord.test_callers}
+                        </div>
+                      ) : null}
+                    </form>
+                  </div>
+                ) : (
+                  <div className="card">
+                    <h2>Connected Customers ({operatorAccounts.length})</h2>
+                    {operatorAccounts.length === 0 ? (
+                      <p style={{ fontSize: 12, color: 'var(--muted)' }}>No customers have connected yet.</p>
+                    ) : (
+                      operatorAccounts.map((a) => (
+                        <div key={a.customer_guid} className="item">
+                          <div className="mono">Customer: {a.customer_guid}</div>
+                          <div>Connected: {a.connected_at}</div>
+                          <div className="mono">Phone: {a.phone_guid ?? '(none)'}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                <div className="card">
+                  <h2>{meInfo?.is_operator ? `Phones (${phones.length})` : '2. Your Phone & WhatsApp'}</h2>
+                  {phones.length === 0 ? (
+                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      {meInfo?.is_operator
+                        ? 'No Phones set up yet. Use npm run phone -- set-up or POST /tools/phone/phones.'
+                        : 'Once your account is connected, the operator will set up your Phone.'}
+                    </p>
+                  ) : (
+                    phones.map((p) => {
+                      const rep = phoneReports[p.phone_guid];
+                      const codeItem = whatsappCodes[p.phone_guid];
+                      const codeMsg = whatsappCodeStatus[p.phone_guid];
+                      return (
+                        <div key={p.phone_guid} className="item">
+                          <div className="row" style={{ justifyContent: 'space-between' }}>
+                            <strong>{p.name}</strong>
+                            <span
+                              className={`badge ${
+                                p.status === 'running' ? 'ok' : p.status === 'failed' ? 'err' : ''
+                              }`}
+                            >
+                              {p.status} · chatter: {p.chatter}
+                            </span>
+                          </div>
+                          <div className="mono" style={{ marginTop: 4 }}>Phone GUID: {p.phone_guid}</div>
+                          {meInfo?.is_operator ? (
+                            <div className="mono">Customer GUID: {p.customer_guid}</div>
+                          ) : null}
+                          <div style={{ marginTop: 4 }}>
+                            Number: <strong>{p.number ?? 'pending'}</strong> · Step: {p.step ?? 'none'}
+                          </div>
+                          {p.failure ? (
+                            <div className="status-err" style={{ marginTop: 4 }}>
+                              Failed at {p.failure.step}: {p.failure.reason}
+                            </div>
+                          ) : null}
+
+                          {!meInfo?.is_operator && p.status === 'running' && p.number ? (
+                            <div className="item" style={{ background: '#f8fafc' }}>
+                              <strong>Connect WhatsApp Business Account</strong>
+                              <ol style={{ margin: '6px 0', paddingLeft: 18, fontSize: 11 }}>
+                                <li>Open Telnyx Portal → Messaging → WhatsApp → Embedded Signup.</li>
+                                <li>Sign in to Meta/Facebook and pick/create your WhatsApp Business Account.</li>
+                                <li>
+                                  Enter your Phone&apos;s number (<span className="mono">{p.number}</span>) and choose SMS verification.
+                                </li>
+                                <li>Click &quot;Read WhatsApp Code&quot; below, then enter it in Meta&apos;s window.</li>
+                              </ol>
+                              <div className="row">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleReadWhatsAppCode(p.phone_guid)}
+                                >
+                                  Read WhatsApp Code
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  onClick={() => void handleLoadPhoneReport(p.phone_guid)}
+                                >
+                                  Check WhatsApp Status
+                                </button>
+                              </div>
+                              {codeItem ? (
+                                <div className="otp-box">
+                                  <div className="otp-code">{codeItem.code}</div>
+                                  <div className="mono">Expires: {codeItem.expires_at}</div>
+                                </div>
+                              ) : codeMsg ? (
+                                <div style={{ marginTop: 6, fontSize: 11, color: 'var(--muted)' }}>{codeMsg}</div>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          <div className="row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() => void handleLoadPhoneReport(p.phone_guid)}
+                            >
+                              Report
+                            </button>
+                            {meInfo?.is_operator && p.status === 'running' && p.chatter === 'off' ? (
+                              <button
+                                type="button"
+                                className="ok"
+                                disabled={busyGuid !== null}
+                                onClick={() => void handleSwitchChatterOn(p.phone_guid)}
+                              >
+                                Switch Chatter On
+                              </button>
+                            ) : null}
+                            {p.status === 'running' && p.chatter === 'on' ? (
+                              <button
+                                type="button"
+                                className="secondary"
+                                disabled={busyGuid !== null}
+                                onClick={() => void handleSwitchChatterOff(p.phone_guid)}
+                              >
+                                Switch Chatter Off
+                              </button>
+                            ) : null}
+                            {p.status !== 'removed' && p.status !== 'making' ? (
+                              <button
+                                type="button"
+                                className="danger"
+                                disabled={busyGuid !== null}
+                                onClick={() => void handleRemovePhone(p.phone_guid)}
+                              >
+                                Remove Phone
+                              </button>
+                            ) : null}
+                          </div>
+
+                          {rep ? (
+                            <div className="item" style={{ background: '#fafafa', marginTop: 8 }}>
+                              <div>
+                                <strong>Live Report:</strong> WhatsApp{' '}
+                                <span className={`badge ${rep.whatsapp_connected ? 'ok' : 'warn'}`}>
+                                  {rep.whatsapp_connected ? 'connected' : 'not connected'}
+                                </span>
+                              </div>
+                              <div className="mono">Calnode event: {rep.calnode_event ?? '(none)'}</div>
+                              <div className="mono">Assistant: {rep.telnyx_assistant_id ?? '(none)'}</div>
+                              <div className="mono">
+                                Checks:{' '}
+                                {Object.entries(rep.checks)
+                                  .map(([k, v]) => `${k}=${v ? 'ok' : 'no'}`)
+                                  .join(', ')}
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
 
             <div className="card">
               <h2>1. Connect Telnyx (Owner Form)</h2>
@@ -617,6 +1099,8 @@ export default function App() {
                 </div>
               ))}
             </div>
+              </>
+            )}
           </div>
 
           <div className="chat-panel">

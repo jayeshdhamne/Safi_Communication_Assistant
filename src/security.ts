@@ -24,6 +24,7 @@ const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'AWS access key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: 'Generic API secret', regex: /\b(sk|pk)_(live|test)_[0-9A-Za-z]{16,}\b/ },
   { label: 'Supabase key', regex: /\bsb_(secret|publishable)_[0-9A-Za-z_-]{16,}\b/ },
+  { label: 'Generic password/token assignment', regex: /\b(?:api_?key|secret_?key|password|token)\s*[:=]\s*["']?[A-Za-z0-9._-]{12,}/i },
 ];
 
 const PHONE_PATTERNS: RegExp[] = [
@@ -101,6 +102,10 @@ export function hashCanonicalJson(value: unknown): string {
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
+export function hashSenderPhone(phoneGuid: string, senderPhone: string, hexKey: string): string {
+  return crypto.createHmac('sha256', hexKey).update(`${phoneGuid}:${senderPhone}`).digest('hex');
+}
+
 export function encryptSecret(plaintext: string, hexKey: string): string {
   const key = Buffer.from(hexKey, 'hex');
   if (key.length !== 32) {
@@ -153,7 +158,6 @@ export function verifyTelnyxSignature(
     if (rawKey.length !== 32) {
       return false;
     }
-    // Wrap raw 32-byte Ed25519 public key in SPKI DER header (12 bytes)
     const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
     const keyObject = crypto.createPublicKey({
       key: Buffer.concat([spkiPrefix, rawKey]),
@@ -176,4 +180,32 @@ export function normalizePhoneNumber(phone: string): string {
     ]);
   }
   return cleaned;
+}
+
+export function extractWhatsAppVerificationCode(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Prefer codes explicitly associated with WhatsApp / verification / OTP (supports hyphenated like 123-456).
+  const contextual = trimmed.match(
+    /(?:whatsapp|verification|security|confirm(?:ation)?|code|otp)[^\d]{0,30}(\d{3}[-\s]?\d{3}|\d{4,8})\b/i,
+  );
+  if (contextual?.[1]) {
+    const digits = contextual[1].replace(/[-\s]/g, '');
+    if (/^[0-9]{4,8}$/.test(digits)) return digits;
+  }
+
+  // Fallback for messages containing a 6-digit code like 123-456 or 123456.
+  const six = trimmed.match(/\b(\d{3}[-\s]\d{3}|\d{6})\b/);
+  if (six?.[1]) {
+    const digits = six[1].replace(/[-\s]/g, '');
+    if (/^[0-9]{4,8}$/.test(digits)) return digits;
+  }
+
+  // Standalone 4-8 digit message
+  if (/^[0-9]{4,8}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
 }

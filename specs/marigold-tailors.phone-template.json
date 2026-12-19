@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0.0",
+  "name": "Marigold Tailors telephone",
+  "business": "marigold-tailors",
+  "greeting": "Thank you for calling Marigold Tailors. I am an AI receptionist. How can I help you?",
+  "says_it_is_ai": true,
+  "voice": "standard",
+  "language": "en-US",
+  "knowledge": [
+    {
+      "title": "What Marigold Tailors does",
+      "text": "Marigold Tailors makes clothes to measure for men and women, and alters clothes bought elsewhere."
+    },
+    {
+      "title": "Two weeks from the first fitting",
+      "text": "An order takes two weeks. The first fitting is in week 1, when the measurements are taken and the cloth is chosen. The final fitting is in week 2."
+    },
+    {
+      "title": "The first fitting is free",
+      "text": "The first fitting at Marigold Tailors is free, and it takes thirty minutes."
+    },
+    {
+      "title": "Pricing",
+      "text": "Marigold Tailors does not quote prices by telephone. The price is agreed at the first fitting."
+    },
+    {
+      "title": "Opening hours",
+      "text": "The shop is open from Tuesday to Saturday, from 10 in the morning to 6 in the evening."
+    },
+    {
+      "title": "How to reach Marigold Tailors",
+      "text": "Email hello@marigold-tailors.example. Address: 12 Sample Lane, Example City, CA 94000."
+    }
+  ],
+  "calendar": {
+    "provider": "calnode",
+    "event": "first-fitting",
+    "title": "First fitting",
+    "minutes": 30,
+    "timezone": "America/Los_Angeles"
+  },
+  "transfer_to": [
+    "owner"
+  ],
+  "outbound": {
+    "allowed": true,
+    "needs_owner_approval": true
+  },
+  "limits": {
+    "calls_per_day": 20,
+    "minutes_per_call": 10,
+    "cost_per_day_usd": 10
+  },
+  "recording": "off",
+  "number": {
+    "country": "US",
+    "area_code": "415"
+  },
+  "chatter": {
+    "opening": "Hello, this is Marigold Tailors. I am an AI receptionist, and I answer in writing here.",
+    "text_only": "I can read written messages only. Please write your question, or call this number.",
+    "answers_per_day": 50
+  }
+}

@@ -1,7 +1,7 @@
 // Copyright 2026 Lotus AI Works LLC. Proprietary and confidential.
 
 import { AppProblemError, assertNoPhoneNumbers, assertNoSecrets, hashCanonicalJson } from './security.js';
-import type { InstanceRecord, Problem, ReceptionistTemplate, TemplateRecord } from './types.js';
+import type { InstanceRecord, PhoneTemplate, Problem, ReceptionistTemplate, TemplateRecord } from './types.js';
 
 export interface GatewayClient {
   registerTemplate(params: {
@@ -10,7 +10,7 @@ export interface GatewayClient {
     name: string;
     parentTemplateGuid: string | null;
     schema: Record<string, unknown>;
-    template: ReceptionistTemplate;
+    template: ReceptionistTemplate | PhoneTemplate | Record<string, unknown>;
     sourceUri: string | null;
   }): Promise<TemplateRecord>;
 
@@ -57,7 +57,7 @@ export class HttpGatewayClient implements GatewayClient {
     name: string;
     parentTemplateGuid: string | null;
     schema: Record<string, unknown>;
-    template: ReceptionistTemplate;
+    template: ReceptionistTemplate | PhoneTemplate | Record<string, unknown>;
     sourceUri: string | null;
   }): Promise<TemplateRecord> {
     assertNoSecrets(params.template, '/template');

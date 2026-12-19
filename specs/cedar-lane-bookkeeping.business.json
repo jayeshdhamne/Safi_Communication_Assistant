@@ -1,0 +1,78 @@
+{
+  "schema_version": "1.0.0",
+  "id": "cedar-lane-bookkeeping",
+  "name": "Cedar Lane Bookkeeping",
+  "legal_name": "Cedar Lane Bookkeeping (sample business)",
+  "website": "https://www.cedar-lane-bookkeeping.example/",
+  "summary": "Cedar Lane Bookkeeping is a sample business, invented for testing. It keeps the books of small shops and trades: invoices, payments and the monthly accounts. A new client is up to date within three weeks.",
+  "offer": {
+    "name": "Monthly bookkeeping",
+    "description": "Invoices, payments and monthly accounts kept for a small business, with one bookkeeper who knows the client.",
+    "first_consultation": "free",
+    "pricing": "published"
+  },
+  "delivery": {
+    "total_weeks": 3,
+    "steps": [
+      {
+        "id": "review",
+        "name": "Review",
+        "first_week": 1,
+        "last_week": 1,
+        "what_happens": "The bookkeeper reviews the client's records and lists what is missing."
+      },
+      {
+        "id": "catch-up",
+        "name": "Catch-up",
+        "first_week": 2,
+        "last_week": 3,
+        "what_happens": "The books are brought up to date, and the first monthly accounts are sent."
+      }
+    ]
+  },
+  "service": {
+    "channels": [
+      "phone",
+      "email"
+    ],
+    "human": "One named bookkeeper looks after each client.",
+    "runs_in": "The office of Cedar Lane Bookkeeping."
+  },
+  "contact": {
+    "phone": "+1 512-555-0178",
+    "email": "office@cedar-lane-bookkeeping.example",
+    "address": "40 Sample Road, Example Town, TX 78000"
+  },
+  "facts": [
+    {
+      "id": "what-we-do",
+      "title": "What Cedar Lane Bookkeeping does",
+      "text": "Cedar Lane Bookkeeping keeps the books of small shops and trades: invoices, payments and the monthly accounts."
+    },
+    {
+      "id": "three-weeks",
+      "title": "Up to date in three weeks",
+      "text": "A new client is up to date within three weeks. Week 1 is the review of the records. Weeks 2 and 3 are the catch-up, and the first monthly accounts are sent at the end."
+    },
+    {
+      "id": "first-meeting",
+      "title": "The first meeting is free",
+      "text": "The first meeting with Cedar Lane Bookkeeping is free, and it takes forty-five minutes."
+    },
+    {
+      "id": "pricing",
+      "title": "Pricing",
+      "text": "Monthly bookkeeping costs 300 US dollars a month for a business with up to 100 invoices a month."
+    },
+    {
+      "id": "named-bookkeeper",
+      "title": "One bookkeeper for each client",
+      "text": "One named bookkeeper looks after each client and answers their questions."
+    },
+    {
+      "id": "contact",
+      "title": "How to reach Cedar Lane Bookkeeping",
+      "text": "Email office@cedar-lane-bookkeeping.example. Address: 40 Sample Road, Example Town, TX 78000."
+    }
+  ]
+}
