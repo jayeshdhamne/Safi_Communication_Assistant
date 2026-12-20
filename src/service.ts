@@ -1196,13 +1196,27 @@ export class CommunicationAssistantService {
       !existingSession || nowMs - Date.parse(existingSession.last_message_at) > 24 * 60 * 60 * 1000;
 
     const mediaArr = Array.isArray(payload.media) ? payload.media : [];
-    const rawText = typeof payload.text === 'string' ? payload.text.trim() : '';
+    const nestedMsg =
+      (payload.body && typeof payload.body === 'object' ? (payload.body as Record<string, unknown>) : null) ??
+      (payload.whatsapp_message && typeof payload.whatsapp_message === 'object'
+        ? (payload.whatsapp_message as Record<string, unknown>)
+        : null);
+    const nestedType = nestedMsg && typeof nestedMsg.type === 'string' ? nestedMsg.type.toLowerCase() : '';
+    const nestedText =
+      nestedMsg?.text && typeof nestedMsg.text === 'object'
+        ? typeof (nestedMsg.text as { body?: unknown }).body === 'string'
+          ? (nestedMsg.text as { body: string }).body.trim()
+          : ''
+        : typeof nestedMsg?.text === 'string'
+          ? nestedMsg.text.trim()
+          : '';
+    const flatText = typeof payload.text === 'string' ? payload.text.trim() : '';
+    const rawText = nestedText || flatText;
+
     const hasInteractiveOrNonText = Boolean(
       mediaArr.length > 0 ||
         (payload.payload && typeof payload.payload === 'object') ||
-        (payload.whatsapp_message &&
-          typeof payload.whatsapp_message === 'object' &&
-          (payload.whatsapp_message as { type?: string }).type !== 'text'),
+        (nestedMsg && nestedType !== 'text'),
     );
     const isPlainText = rawText.length > 0 && !hasInteractiveOrNonText;
     const kind: 'answer' | 'text-only' = isPlainText ? 'answer' : 'text-only';
@@ -1221,7 +1235,7 @@ export class CommunicationAssistantService {
         });
       }
 
-      let conversationId = isNewChat ? null : existingSession!.telnyx_conversation_id;
+      let conversationId = isNewChat ? '' : existingSession!.telnyx_conversation_id;
 
       // Step 5 & 6: Reply based on kind
       if (!isPlainText) {
@@ -1233,9 +1247,6 @@ export class CommunicationAssistantService {
           webhookUrl: messageWebhookUrl,
           text: phone.template_json.chatter.text_only,
         });
-        if (!conversationId) {
-          conversationId = uuidv7();
-        }
       } else {
         const prompt = [
           '[Channel: WhatsApp written chat. Reply in plain text using only Business Knowledge.',
