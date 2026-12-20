@@ -68,6 +68,19 @@ export class HttpCalnodeClient implements CalnodeClient {
     if (res.status === 409) {
       const exists = await this.eventExists(params.slug);
       if (exists) return;
+      const reactivate = await fetch(`${this.calnodeUrl}/v1/event-types/${encodeURIComponent(params.slug)}`, {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify({
+          name: params.title,
+          duration_minutes: params.minutes,
+          slot_interval_minutes: params.minutes,
+          is_active: true,
+          archived: false,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (reactivate.ok) return;
     }
     const text = await res.text().catch(() => '');
     throw new Error(`Calnode create event failed (${res.status}): ${text || 'unavailable'}`);
@@ -111,6 +124,23 @@ export class HttpCalnodeClient implements CalnodeClient {
       headers: this.headers(),
       signal: AbortSignal.timeout(5000),
     });
+    if (res.status === 409) {
+      // Calnode forbids deleting event types that have booking history — deactivate instead.
+      const patch = await fetch(`${this.calnodeUrl}/v1/event-types/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify({ is_active: false, archived: true }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (patch.ok || patch.status === 404) return;
+      const fallback = await fetch(`${this.calnodeUrl}/v1/event-types/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify({ is_active: false }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (fallback.ok || fallback.status === 404) return;
+    }
     if (!res.ok && res.status !== 404) {
       const text = await res.text().catch(() => '');
       throw new Error(`Calnode delete event failed (${res.status}): ${text}`);
