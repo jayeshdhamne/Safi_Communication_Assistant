@@ -547,14 +547,21 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(r1Dup.status).toBe(200);
     expect(telnyxMock.sentWhatsAppMessages.length).toBe(2);
 
-    // 4. Test caller 2nd text in same chat -> NO repeated opening sentence
-    const r2 = await sendWaWebhook('wa-evt-2', '+14155550301', { type: 'text', text: 'What are your fitting prices?' });
+    // 4. Test caller 2nd text in real Telnyx WhatsApp payload.body format -> NO repeated opening sentence, answers from knowledge!
+    const r2 = await sendWaWebhook('wa-evt-2', '+14155550301', {
+      type: 'WHATSAPP',
+      body: { id: 'wamid-2', type: 'text', text: { body: 'What are your fitting prices?' } },
+    });
     expect(r2.status).toBe(200);
     expect(telnyxMock.sentWhatsAppMessages.length).toBe(3);
     expect(telnyxMock.sentWhatsAppMessages[2].text).not.toContain(marigoldTemplate.chatter.opening);
+    expect(telnyxMock.sentWhatsAppMessages[2].text).not.toBe(marigoldTemplate.chatter.text_only);
 
-    // 5. Non-text WhatsApp message (photo) -> sends text_only fixed reply
-    const r3 = await sendWaWebhook('wa-evt-3', '+14155550301', { type: 'image', media: [{ url: 'https://example.com/a.jpg' }] });
+    // 5. Non-text WhatsApp message (photo in real Telnyx body format) -> sends text_only fixed reply
+    const r3 = await sendWaWebhook('wa-evt-3', '+14155550301', {
+      type: 'WHATSAPP',
+      body: { id: 'wamid-3', type: 'image', image: { id: 'img-123' } },
+    });
     expect(r3.status).toBe(200);
     expect(telnyxMock.sentWhatsAppMessages.length).toBe(4);
     expect(telnyxMock.sentWhatsAppMessages[3].text).toBe(marigoldTemplate.chatter.text_only);

@@ -666,8 +666,8 @@ export class HttpTelnyxClient implements TelnyxClient {
     message: string;
     metadata?: Record<string, string>;
   }): Promise<{ conversationId: string; reply: string }> {
-    let conversationId = input.conversationId ?? null;
-    if (!conversationId) {
+    let conversationId = input.conversationId?.trim() || null;
+    const createConversation = async (): Promise<string> => {
       const created = await this.telnyxFetch<{ id?: string; data?: { id?: string } }>(
         input.apiKey,
         '/ai/conversations',
@@ -677,13 +677,18 @@ export class HttpTelnyxClient implements TelnyxClient {
           metadata: input.metadata ?? { channel: 'whatsapp' },
         },
       );
-      conversationId = created.id ?? created.data?.id ?? null;
-      if (!conversationId) {
+      const id = created.id ?? created.data?.id ?? null;
+      if (!id) {
         throw new Error('Telnyx did not return a conversation ID.');
       }
+      return id;
+    };
+
+    if (!conversationId) {
+      conversationId = await createConversation();
     }
 
-    const res = await this.telnyxFetch<{ content?: string; data?: { content?: string } }>(
+    let chatCall = await this.telnyxRequest<{ content?: string; data?: { content?: string } }>(
       input.apiKey,
       `/ai/assistants/${encodeURIComponent(input.assistantId)}/chat`,
       'POST',
@@ -692,6 +697,23 @@ export class HttpTelnyxClient implements TelnyxClient {
         content: input.message,
       },
     );
+    if (!chatCall.ok && chatCall.status === 404) {
+      // Recover automatically if a stored conversation_id is missing/expired in Telnyx.
+      conversationId = await createConversation();
+      chatCall = await this.telnyxRequest<{ content?: string; data?: { content?: string } }>(
+        input.apiKey,
+        `/ai/assistants/${encodeURIComponent(input.assistantId)}/chat`,
+        'POST',
+        {
+          conversation_id: conversationId,
+          content: input.message,
+        },
+      );
+    }
+    if (!chatCall.ok) {
+      throw new Error(`Telnyx chat failed (${chatCall.status}).`);
+    }
+    const res = chatCall.data ?? {};
     const reply = (res.content ?? res.data?.content ?? '').trim();
     if (!reply) {
       throw new Error('Telnyx assistant returned an empty chat reply.');
