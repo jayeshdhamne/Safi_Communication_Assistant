@@ -368,7 +368,7 @@ export class HttpTelnyxClient implements TelnyxClient {
       },
       interruption_settings: {
         enable: true,
-        disable_greeting_interruption: false,
+        disable_greeting_interruption: true,
         start_speaking_plan: {
           wait_seconds: 0.1,
           transcription_endpointing_plan: {
@@ -807,12 +807,17 @@ export class HttpTelnyxClient implements TelnyxClient {
     sentence: string,
     clientState?: string,
   ): Promise<void> {
-    await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/speak`, 'POST', {
-      payload: sentence,
-      voice: 'female',
-      language: 'en-US',
-      ...(clientState ? { client_state: Buffer.from(clientState, 'utf8').toString('base64') } : {}),
-    });
+    try {
+      await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/speak`, 'POST', {
+        payload: sentence,
+        voice: 'female',
+        language: 'en-US',
+        ...(clientState ? { client_state: Buffer.from(clientState, 'utf8').toString('base64') } : {}),
+      });
+    } catch (err) {
+      await this.hangupCall(apiKey, callControlId).catch(() => {});
+      throw err;
+    }
     setTimeout(() => {
       void this.hangupCall(apiKey, callControlId).catch(() => {});
     }, 6500);

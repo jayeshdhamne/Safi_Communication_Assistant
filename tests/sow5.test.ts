@@ -600,6 +600,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
         id: 'evt-marigold-call-1',
         payload: {
           call_control_id: 'ccid-marigold-1',
+          call_session_id: 'sess-marigold-1',
           direction: 'incoming',
           from: '+14155550301',
           to: marigoldNumber,
@@ -644,23 +645,17 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(xferRes.status).toBe(200);
     expect(telnyxMock.actions.some((a) => a.type === 'transfer' && a.detail === '+14155550201')).toBe(true);
 
-    // If transfer Leg B hangs up busy/unanswered before bridging, Leg A receives polite busy message + hangup
-    const legBState = Buffer.from(
-      JSON.stringify({
-        transfer_parent_ccid: 'ccid-marigold-1',
-        call_guid: callsList.calls[0].call_guid,
-        instance_guid: phoneAfterCall.receptionist_guid,
-      }),
-      'utf8',
-    ).toString('base64');
+    // If transfer Leg B hangs up busy/unanswered before bridging (matched by shared call_session_id without client_state),
+    // Leg A receives polite busy message + hangup
     const legBHangupPayload = {
       data: {
         event_type: 'call.hangup',
         id: 'evt-marigold-legb-busy',
         payload: {
           call_control_id: 'ccid-marigold-legb-1',
+          call_session_id: 'sess-marigold-1',
+          direction: 'outgoing',
           hangup_cause: 'user_busy',
-          client_state: legBState,
         },
       },
     };
