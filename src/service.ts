@@ -1105,8 +1105,11 @@ export class CommunicationAssistantService {
     }
 
     const msgType = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
+    const payloadChannel = typeof payload.channel === 'string' ? payload.channel.toLowerCase() : '';
     const isWhatsApp =
       msgType === 'whatsapp' ||
+      payloadChannel === 'whatsapp' ||
+      eventType.toLowerCase().startsWith('whatsapp.') ||
       fromProvider.toLowerCase() === 'whatsapp' ||
       toLineType.toLowerCase() === 'whatsapp' ||
       Boolean(payload.whatsapp_message);

@@ -536,41 +536,41 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(unknownRes.status).toBe(200);
     expect(telnyxMock.sentWhatsAppMessages.length).toBe(0);
 
-    // 2. Test caller 1st text -> answered with opening sentence once + Turn 1 answer
+    // 2. Test caller 1st text -> opening sentence once + Turn 1 answer (2 WhatsApp sends, 1 counted answer)
     const r1 = await sendWaWebhook('wa-evt-1', '+14155550301', { type: 'text', text: 'What are your hours?' });
     expect(r1.status).toBe(200);
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(1);
-    expect(telnyxMock.sentWhatsAppMessages[0].text).toContain(marigoldTemplate.chatter.opening);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(2);
+    expect(telnyxMock.sentWhatsAppMessages[0].text).toBe(marigoldTemplate.chatter.opening);
 
     // 3. Duplicate webhook delivery (same evtId) -> acted on ONCE
     const r1Dup = await sendWaWebhook('wa-evt-1', '+14155550301', { type: 'text', text: 'What are your hours?' });
     expect(r1Dup.status).toBe(200);
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(1);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(2);
 
     // 4. Test caller 2nd text in same chat -> NO repeated opening sentence
     const r2 = await sendWaWebhook('wa-evt-2', '+14155550301', { type: 'text', text: 'What are your fitting prices?' });
     expect(r2.status).toBe(200);
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(2);
-    expect(telnyxMock.sentWhatsAppMessages[1].text).not.toContain(marigoldTemplate.chatter.opening);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(3);
+    expect(telnyxMock.sentWhatsAppMessages[2].text).not.toContain(marigoldTemplate.chatter.opening);
 
     // 5. Non-text WhatsApp message (photo) -> sends text_only fixed reply
     const r3 = await sendWaWebhook('wa-evt-3', '+14155550301', { type: 'image', media: [{ url: 'https://example.com/a.jpg' }] });
     expect(r3.status).toBe(200);
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(3);
-    expect(telnyxMock.sentWhatsAppMessages[2].text).toBe(marigoldTemplate.chatter.text_only);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(4);
+    expect(telnyxMock.sentWhatsAppMessages[3].text).toBe(marigoldTemplate.chatter.text_only);
 
     // 6. Verify no message words or test caller phone numbers appear in logged events
     const serializedEvents = JSON.stringify(eventSink.events);
     expect(serializedEvents).not.toContain('What are your hours?');
     expect(serializedEvents).not.toContain('+14155550301');
 
-    // 7. Exhaust Marigold answers_per_day (50) -> 51st message is NOT answered
+    // 7. Exhaust Marigold answers_per_day (50) -> 51st message is NOT answered (total sends = 1 opening + 50 answers)
     for (let i = 4; i <= 50; i += 1) {
       await sendWaWebhook(`wa-evt-${i}`, '+14155550301', { type: 'text', text: `Question ${i}` });
     }
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(51);
     await sendWaWebhook('wa-evt-51', '+14155550301', { type: 'text', text: 'Question 51 over limit' });
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(51);
 
     // 8. Test customer switching Chatter off
     const offRes = await fetch(`${baseUrl}/tools/phone/phones/${marigoldPhoneGuid}/chatter/off`, {
@@ -582,7 +582,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
 
     // Even a 2nd test caller gets no reply while Chatter is off
     await sendWaWebhook('wa-evt-while-off', '+14155550302', { type: 'text', text: 'Hello?' });
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(51);
   });
 
   it('keeps voice call routing, transfer, Calnode booking, and approve_change synced for Marigold + Lotus simultaneously (A28)', async () => {
@@ -691,6 +691,33 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: rawLotus,
     });
     expect(lotusRes.status).toBe(200);
+    expect(telnyxMock.actions.some((a) => a.type === 'answer' && a.callControlId === 'ccid-lotus-1')).toBe(true);
+
+    const lotusAnsweredPayload = {
+      data: {
+        event_type: 'call.answered',
+        id: 'evt-lotus-call-1-ans',
+        payload: {
+          call_control_id: 'ccid-lotus-1',
+          direction: 'incoming',
+          from: '+14155550111',
+          to: '+13632221757',
+        },
+      },
+    };
+    const rawLotusAns = Buffer.from(JSON.stringify(lotusAnsweredPayload), 'utf8');
+    const tsLotusAns = String(Math.floor(Date.now() / 1000));
+    const sigLotusAns = signTelnyxWebhook(rawLotusAns, keyLotus.privateKey, tsLotusAns);
+    const lotusAnsRes = await fetch(`${baseUrl}/v1/webhooks/telnyx/calls`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'telnyx-signature-ed25519': sigLotusAns,
+        'telnyx-timestamp': tsLotusAns,
+      },
+      body: rawLotusAns,
+    });
+    expect(lotusAnsRes.status).toBe(200);
     expect(telnyxMock.actions.some((a) => a.type === 'ai_assistant_start' && a.callControlId === 'ccid-lotus-1')).toBe(
       true,
     );
