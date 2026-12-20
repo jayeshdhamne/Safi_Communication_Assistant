@@ -2205,6 +2205,17 @@ export class CommunicationAssistantService {
       return { accepted: true, action: 'answered', call_guid: existingCall.call_guid };
     }
 
+    if (
+      (eventType === 'call.machine.detection.ended' || eventType === 'call.machine.greeting.ended') &&
+      existingCall
+    ) {
+      const amdResult = typeof payload.result === 'string' ? payload.result.toLowerCase() : '';
+      if (callControlId && (amdResult === 'machine' || amdResult === 'fax' || amdResult.startsWith('machine_'))) {
+        await this.telnyx.hangupCall(creds.apiKey, callControlId).catch(() => {});
+      }
+      return { accepted: true, action: 'ended', call_guid: existingCall.call_guid };
+    }
+
     if (eventType === 'call.cost' && existingCall) {
       const totalCostRaw =
         payload.total_cost ?? payload.cost_usd ?? (payload.cost as { amount?: unknown } | undefined)?.amount;
@@ -2594,24 +2605,42 @@ export class CommunicationAssistantService {
       throw new AppProblemError('not-found', 'Active call control session not found.', 404);
     }
 
-    await this.telnyx.transferCall(creds.apiKey, call.telnyx_call_control_id, targetNumber);
-    await this.store.updateCall({ callGuid: call.call_guid, outcome: 'transferred' });
+    try {
+      await this.telnyx.transferCall(creds.apiKey, call.telnyx_call_control_id, targetNumber);
+      await this.store.updateCall({ callGuid: call.call_guid, outcome: 'transferred' });
 
-    await this.events.emit(
-      buildEvent({
-        name: 'call.transferred',
-        outcome: 'ok',
-        template_guid: rec.template_guid,
-        instance_guid: rec.instance_guid,
-        data: { call_guid: ctx.callGuid },
-      }),
-    );
+      await this.events.emit(
+        buildEvent({
+          name: 'call.transferred',
+          outcome: 'ok',
+          template_guid: rec.template_guid,
+          instance_guid: rec.instance_guid,
+          data: { call_guid: ctx.callGuid },
+        }),
+      );
 
-    return {
-      status: 'transferred',
-      call_guid: ctx.callGuid,
-      target_id: params.targetId,
-      message: null,
-    };
+      return {
+        status: 'transferred',
+        call_guid: ctx.callGuid,
+        target_id: params.targetId,
+        message: null,
+      };
+    } catch (err) {
+      await this.events.emit(
+        buildEvent({
+          name: 'call.transferred',
+          outcome: 'failed',
+          template_guid: rec.template_guid,
+          instance_guid: rec.instance_guid,
+          data: { call_guid: ctx.callGuid },
+        }),
+      );
+      return {
+        status: 'failed',
+        call_guid: ctx.callGuid,
+        target_id: params.targetId,
+        message: (err as Error).message,
+      };
+    }
   }
 }

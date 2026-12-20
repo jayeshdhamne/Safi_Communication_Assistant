@@ -376,8 +376,14 @@ export class HttpTelnyxClient implements TelnyxClient {
       telephony_settings: {
         supports_unauthenticated_web_calls: false,
         noise_suppression: 'disabled',
-        user_idle_timeout_secs: 30,
-        user_idle_reply_secs: 10,
+        user_idle_timeout_secs: 20,
+        user_idle_reply_secs: 8,
+        voicemail_detection: {
+          detection_mode: 'premium',
+          on_voicemail_detected: {
+            action: 'stop_assistant',
+          },
+        },
         recording_settings: {
           enabled: false,
         },
@@ -759,6 +765,7 @@ export class HttpTelnyxClient implements TelnyxClient {
       to: input.toNumber,
       from: input.fromNumber,
       webhook_url: input.webhookUrl,
+      answering_machine_detection: 'detect',
       client_state: Buffer.from(input.clientState, 'utf8').toString('base64'),
     });
     return { callControlId: res.data.call_control_id };
