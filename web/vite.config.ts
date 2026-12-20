@@ -8,6 +8,16 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      '/tools': 'http://127.0.0.1:3000',
+      '/v1': 'http://127.0.0.1:3000',
+      '/api': 'http://127.0.0.1:3000',
+      '/health': 'http://127.0.0.1:3000',
+    },
+  },
+  preview: {
+    port: 4173,
+    proxy: {
+      '/tools': 'http://127.0.0.1:3000',
       '/v1': 'http://127.0.0.1:3000',
       '/api': 'http://127.0.0.1:3000',
       '/health': 'http://127.0.0.1:3000',
