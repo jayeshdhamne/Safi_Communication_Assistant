@@ -60,8 +60,14 @@ export interface TelnyxClient {
   answerCall(apiKey: string, callControlId: string, clientState?: string): Promise<void>;
   startAssistantOnCall(apiKey: string, callControlId: string, assistantId: string): Promise<void>;
   speakAndHangup(apiKey: string, callControlId: string, sentence: string): Promise<void>;
+  speakOnActiveCall(apiKey: string, callControlId: string, sentence: string, clientState?: string): Promise<void>;
   hangupCall(apiKey: string, callControlId: string): Promise<void>;
-  transferCall(apiKey: string, callControlId: string, targetPhoneNumber: string): Promise<void>;
+  transferCall(
+    apiKey: string,
+    callControlId: string,
+    targetPhoneNumber: string,
+    clientState?: string,
+  ): Promise<void>;
 
   verifyAccountKey(apiKey: string): Promise<{ valid: boolean; publicKey: string | null }>;
   findNumberInAccount(apiKey: string, phoneNumber: string): Promise<TelnyxNumberInfo | null>;
@@ -795,13 +801,37 @@ export class HttpTelnyxClient implements TelnyxClient {
     }, 5000);
   }
 
+  async speakOnActiveCall(
+    apiKey: string,
+    callControlId: string,
+    sentence: string,
+    clientState?: string,
+  ): Promise<void> {
+    await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/speak`, 'POST', {
+      payload: sentence,
+      voice: 'female',
+      language: 'en-US',
+      ...(clientState ? { client_state: Buffer.from(clientState, 'utf8').toString('base64') } : {}),
+    });
+    setTimeout(() => {
+      void this.hangupCall(apiKey, callControlId).catch(() => {});
+    }, 6500);
+  }
+
   async hangupCall(apiKey: string, callControlId: string): Promise<void> {
     await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/hangup`, 'POST', {});
   }
 
-  async transferCall(apiKey: string, callControlId: string, targetPhoneNumber: string): Promise<void> {
+  async transferCall(
+    apiKey: string,
+    callControlId: string,
+    targetPhoneNumber: string,
+    clientState?: string,
+  ): Promise<void> {
     await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/transfer`, 'POST', {
       to: targetPhoneNumber,
+      timeout_secs: 25,
+      ...(clientState ? { client_state: Buffer.from(clientState, 'utf8').toString('base64') } : {}),
     });
   }
 }
@@ -1041,11 +1071,20 @@ export class MockTelnyxClient implements TelnyxClient {
     this.actions.push({ type: 'speak_and_hangup', callControlId, detail: sentence });
   }
 
+  async speakOnActiveCall(_apiKey: string, callControlId: string, sentence: string): Promise<void> {
+    this.actions.push({ type: 'speak_on_active', callControlId, detail: sentence });
+  }
+
   async hangupCall(_apiKey: string, callControlId: string): Promise<void> {
     this.actions.push({ type: 'hangup', callControlId });
   }
 
-  async transferCall(_apiKey: string, callControlId: string, targetPhoneNumber: string): Promise<void> {
+  async transferCall(
+    _apiKey: string,
+    callControlId: string,
+    targetPhoneNumber: string,
+    _clientState?: string,
+  ): Promise<void> {
     this.actions.push({ type: 'transfer', callControlId, detail: targetPhoneNumber });
   }
 }
