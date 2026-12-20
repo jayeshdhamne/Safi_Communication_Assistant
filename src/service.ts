@@ -109,6 +109,11 @@ export function toPublicPhoneRecord(rec: StoredPhoneRecord, showNumber = true): 
 export class CommunicationAssistantService {
   private readonly activeMinuteTimers = new Map<string, NodeJS.Timeout>();
   private readonly bridgedTransferParents = new Set<string>();
+  private readonly transferredParents = new Set<string>();
+  private readonly sessionToParentCall = new Map<
+    string,
+    { parentCcid: string; callGuid: string; instanceGuid: string }
+  >();
   private readonly inFlightApprovals = new Set<string>();
   private readonly activeSetupTasks = new Map<string, Promise<void>>();
   private readonly calnode: CalnodeClient;
@@ -2050,6 +2055,7 @@ export class CommunicationAssistantService {
     const payload = params.body?.data?.payload ?? {};
     const eventType = params.body?.data?.event_type ?? '';
     const callControlId = typeof payload.call_control_id === 'string' ? payload.call_control_id : '';
+    const callSessionId = typeof payload.call_session_id === 'string' ? payload.call_session_id : '';
     const toNumber = typeof payload.to === 'string' ? payload.to : '';
     const fromNumber = typeof payload.from === 'string' ? payload.from : '';
     const directionRaw = typeof payload.direction === 'string' ? payload.direction : 'incoming';
@@ -2070,6 +2076,7 @@ export class CommunicationAssistantService {
       }
     })();
 
+    const sessionParent = callSessionId ? this.sessionToParentCall.get(callSessionId) ?? null : null;
     const existingCall = callControlId ? await this.store.findCallByControlId(callControlId) : null;
     let rec: StoredReceptionist | null = existingCall
       ? await this.store.getReceptionist(existingCall.instance_guid)
@@ -2077,6 +2084,9 @@ export class CommunicationAssistantService {
 
     if (!rec && parsedClientState?.instance_guid) {
       rec = await this.store.getReceptionist(parsedClientState.instance_guid);
+    }
+    if (!rec && sessionParent?.instanceGuid) {
+      rec = await this.store.getReceptionist(sessionParent.instanceGuid);
     }
     if (!rec && toNumber) {
       rec = await this.store.findActiveReceptionistByPhone(toNumber);
@@ -2199,6 +2209,13 @@ export class CommunicationAssistantService {
       });
 
       if (callControlId) {
+        if (callSessionId) {
+          this.sessionToParentCall.set(callSessionId, {
+            parentCcid: callControlId,
+            callGuid,
+            instanceGuid: rec.instance_guid,
+          });
+        }
         await this.telnyx.answerCall(creds.apiKey, callControlId, JSON.stringify({ call_guid: callGuid }));
       }
 
@@ -2217,6 +2234,13 @@ export class CommunicationAssistantService {
 
     if (eventType === 'call.answered' && existingCall && existingCall.outcome === 'in_progress') {
       if (callControlId) {
+        if (callSessionId && !this.sessionToParentCall.has(callSessionId)) {
+          this.sessionToParentCall.set(callSessionId, {
+            parentCcid: callControlId,
+            callGuid: existingCall.call_guid,
+            instanceGuid: rec.instance_guid,
+          });
+        }
         await this.telnyx.startAssistantOnCall(creds.apiKey, callControlId, rec.telnyx_assistant_id);
         this.scheduleMinuteLimit(creds.apiKey, callControlId, rec.template_json.limits.minutes_per_call);
       }
@@ -2234,9 +2258,16 @@ export class CommunicationAssistantService {
       return { accepted: true, action: 'ended', call_guid: existingCall.call_guid };
     }
 
-    if (eventType === 'call.bridged' && parsedClientState?.transfer_parent_ccid) {
-      this.bridgedTransferParents.add(parsedClientState.transfer_parent_ccid);
-      return { accepted: true, action: 'ignored', call_guid: parsedClientState.call_guid ?? existingCall?.call_guid ?? null };
+    if (eventType === 'call.bridged') {
+      const parentCcid = parsedClientState?.transfer_parent_ccid ?? sessionParent?.parentCcid;
+      if (parentCcid && (parsedClientState?.transfer_parent_ccid || this.transferredParents.has(parentCcid))) {
+        this.bridgedTransferParents.add(parentCcid);
+      }
+      return {
+        accepted: true,
+        action: 'ignored',
+        call_guid: parsedClientState?.call_guid ?? sessionParent?.callGuid ?? existingCall?.call_guid ?? null,
+      };
     }
 
     if (eventType === 'call.speak.ended' && parsedClientState?.hangup_after_speak && callControlId) {
@@ -2245,26 +2276,33 @@ export class CommunicationAssistantService {
     }
 
     // Handle transfer target leg (Leg B) hanging up busy / unanswered / rejected / ended after talk.
-    if (
+    const legBParentCcid = parsedClientState?.transfer_parent_ccid ?? sessionParent?.parentCcid;
+    const isTransferLegB =
       eventType === 'call.hangup' &&
-      parsedClientState?.transfer_parent_ccid &&
-      callControlId &&
-      parsedClientState.transfer_parent_ccid !== callControlId
-    ) {
-      const parentCcid = parsedClientState.transfer_parent_ccid;
-      const wasBridged = this.bridgedTransferParents.has(parentCcid);
-      this.bridgedTransferParents.delete(parentCcid);
+      Boolean(legBParentCcid) &&
+      Boolean(callControlId) &&
+      legBParentCcid !== callControlId &&
+      Boolean(parsedClientState?.transfer_parent_ccid || (legBParentCcid && this.transferredParents.has(legBParentCcid)));
+    if (isTransferLegB && legBParentCcid) {
+      const wasBridged = this.bridgedTransferParents.has(legBParentCcid);
+      this.bridgedTransferParents.delete(legBParentCcid);
+      this.transferredParents.delete(legBParentCcid);
+      const targetCallGuid = parsedClientState?.call_guid ?? sessionParent?.callGuid ?? null;
 
       const message = wasBridged
         ? 'The owner has ended the call. Thank you for calling, goodbye.'
         : 'Our owner is busy or unavailable right now and could not take your call. Please try again later. Goodbye.';
       const speakState = JSON.stringify({
         instance_guid: rec.instance_guid,
-        call_guid: parsedClientState.call_guid,
+        call_guid: targetCallGuid ?? undefined,
         hangup_after_speak: true,
       });
-      await this.telnyx.speakOnActiveCall(creds.apiKey, parentCcid, message, speakState).catch(() => {});
-      return { accepted: true, action: 'ended', call_guid: parsedClientState.call_guid ?? null };
+      try {
+        await this.telnyx.speakOnActiveCall(creds.apiKey, legBParentCcid, message, speakState);
+      } catch {
+        await this.telnyx.hangupCall(creds.apiKey, legBParentCcid).catch(() => {});
+      }
+      return { accepted: true, action: 'ended', call_guid: targetCallGuid };
     }
 
     if (eventType === 'call.cost' && existingCall) {
@@ -2279,6 +2317,10 @@ export class CommunicationAssistantService {
 
     if (eventType === 'call.hangup' && existingCall) {
       this.bridgedTransferParents.delete(callControlId);
+      this.transferredParents.delete(callControlId);
+      if (callSessionId) {
+        this.sessionToParentCall.delete(callSessionId);
+      }
       const timer = this.activeMinuteTimers.get(callControlId);
       if (timer) {
         clearTimeout(timer);
@@ -2581,6 +2623,7 @@ export class CommunicationAssistantService {
         message: null,
       };
     } catch (err) {
+      this.transferredParents.delete(call.telnyx_call_control_id);
       await this.events.emit(
         buildEvent({
           name: 'booking.made',
@@ -2663,6 +2706,7 @@ export class CommunicationAssistantService {
         call_guid: call.call_guid,
         instance_guid: rec.instance_guid,
       });
+      this.transferredParents.add(call.telnyx_call_control_id);
       await this.telnyx.transferCall(creds.apiKey, call.telnyx_call_control_id, targetNumber, transferState);
       await this.store.updateCall({ callGuid: call.call_guid, outcome: 'transferred' });
 
@@ -2683,6 +2727,7 @@ export class CommunicationAssistantService {
         message: null,
       };
     } catch (err) {
+      this.transferredParents.delete(call.telnyx_call_control_id);
       await this.events.emit(
         buildEvent({
           name: 'call.transferred',
