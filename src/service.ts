@@ -2623,7 +2623,6 @@ export class CommunicationAssistantService {
         message: null,
       };
     } catch (err) {
-      this.transferredParents.delete(call.telnyx_call_control_id);
       await this.events.emit(
         buildEvent({
           name: 'booking.made',
