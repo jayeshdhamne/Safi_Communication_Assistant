@@ -398,16 +398,20 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(dupPhoneRes.status).toBe(409);
     expect(((await dupPhoneRes.json()) as { type: string }).type).toBe('customer-has-phone');
 
-    // Live report before WhatsApp connection shows checks true except whatsapp_connected/messages_reach_service
+    // Live report before WhatsApp connection matches phone-report.schema.json
     const repRes = await fetch(`${baseUrl}/tools/phone/phones/${marigoldPhoneGuid}/report`, {
       headers: { Authorization: `Bearer ${CUST_MARIGOLD}` },
     });
     expect(repRes.status).toBe(200);
     const rep = (await repRes.json()) as PhoneReport;
-    expect(rep.checks.number_in_account).toBe(true);
-    expect(rep.checks.calnode_event_present).toBe(true);
-    expect(rep.checks.whatsapp_connected).toBe(false);
-    expect(rep.whatsapp_connected).toBe(false);
+    expect(rep.number.in_account).toBe(true);
+    expect(rep.number.on_receptionist).toBe(true);
+    expect(rep.assistant.in_account).toBe(true);
+    expect(rep.assistant.recording_off).toBe(true);
+    expect(rep.calendar.event).toBe('first-fitting');
+    expect(rep.calendar.exists).toBe(true);
+    expect(rep.chatter.whatsapp_connected).toBe(false);
+    expect(rep.chatter.messages_reach_service).toBe(false);
     expect(JSON.stringify(rep)).not.toContain(API_KEY_MARIGOLD);
   });
 
@@ -458,9 +462,10 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(JSON.stringify(eventSink.events)).not.toContain('482915');
 
     // Expire the OTP manually -> customer gets 404 no-code
-    await store.saveWhatsAppCode({
+    await store.upsertWhatsAppCode({
       phone_guid: marigoldPhoneGuid,
-      code: '482915',
+      customer_guid: CUST_MARIGOLD,
+      encrypted_code: 'expired-placeholder',
       received_at: new Date(Date.now() - 20 * 60_000).toISOString(),
       expires_at: new Date(Date.now() - 10 * 60_000).toISOString(),
     });
@@ -656,9 +661,9 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       },
     });
     expect(approveRes.status).toBe(200);
-    const approved = (await approveRes.json()) as { new_instance_guid: string };
+    const approved = (await approveRes.json()) as { new_receptionist: { instance_guid: string } };
     const phoneAfterApprove = await waitForPhoneTerminal(baseUrl, marigoldPhoneGuid, CUST_MARIGOLD);
-    expect(phoneAfterApprove.receptionist_guid).toBe(approved.new_instance_guid);
+    expect(phoneAfterApprove.receptionist_guid).toBe(approved.new_receptionist.instance_guid);
 
     // Lotus front desk SOW 4 receptionist still answers its own number cleanly!
     const lotusCallPayload = {
@@ -714,7 +719,11 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(snapRes.status).toBe(200);
     const snapReport = (await snapRes.json()) as PhoneReport;
     expect(snapReport.status).toBe('removed');
-    expect(snapReport.number).toBe(marigoldNumber);
+    expect(snapReport.account.key_held).toBe(false);
+    expect(snapReport.number.in_account).toBe(true);
+    expect(snapReport.number.on_receptionist).toBe(false);
+    expect(snapReport.assistant.in_account).toBe(false);
+    expect(snapReport.calendar.exists).toBe(false);
 
     // Secrets destroyed for customer that ran -> attempting new setup returns account-not-connected
     const retryAfterDestroy = await fetch(`${baseUrl}/tools/phone/phones`, {
