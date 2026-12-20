@@ -477,7 +477,10 @@ export class CommunicationAssistantService {
               phone.number = reused.phoneNumber;
               phone.telnyx_number_id = reused.id;
             } else {
-              const ordered = await this.telnyx.orderLocalNumber(apiKey, phone.template_json.number);
+              const ordered = await this.telnyx.orderLocalNumber(apiKey, {
+                country: phone.template_json.number.country,
+                areaCode: phone.template_json.number.area_code,
+              });
               const clash = await this.store.findActivePhoneByNumber(ordered.phoneNumber);
               if (clash) {
                 throw new Error('Ordered telephone number is already assigned to another Phone.');

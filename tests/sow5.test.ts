@@ -205,7 +205,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: JSON.stringify({
         api_key: API_KEY_MARIGOLD,
         agrees_to_charges: false,
-        people: [{ id: 'priya', telephone: '+14155550201' }],
+        people: [{ id: 'owner', telephone: '+14155550201' }],
         test_callers: ['+14155550301'],
       }),
     });
@@ -217,7 +217,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: JSON.stringify({
         api_key: 'BAD_KEY_1234567890',
         agrees_to_charges: true,
-        people: [{ id: 'priya', telephone: '+14155550201' }],
+        people: [{ id: 'owner', telephone: '+14155550201' }],
         test_callers: ['+14155550301'],
       }),
     });
@@ -230,7 +230,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: JSON.stringify({
         api_key: API_KEY_MARIGOLD,
         agrees_to_charges: true,
-        people: [{ id: 'priya', telephone: '+14155550201' }],
+        people: [{ id: 'owner', telephone: '+14155550201' }],
         test_callers: ['+14155550301', '+14155550302'],
       }),
     });
@@ -240,7 +240,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       customer_guid: CUST_MARIGOLD,
       connected: true,
       connected_at: expect.any(String),
-      people: ['priya'],
+      people: ['owner'],
       test_callers: 2,
     });
     expect(JSON.stringify(body)).not.toContain(API_KEY_MARIGOLD);
@@ -378,7 +378,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(runningState.step).toBe('finish');
     expect(runningState.number).toBe(firstAssignedNumber);
     expect(telnyxMock.accountNumbers.get(API_KEY_MARIGOLD)?.size).toBe(1);
-    expect(calnodeMock.events.has('bridal-fitting')).toBe(true);
+    expect(calnodeMock.events.has('first-fitting')).toBe(true);
     marigoldNumber = runningState.number!;
 
     // Second active Phone for same customer refused
@@ -559,13 +559,13 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(serializedEvents).not.toContain('What are your hours?');
     expect(serializedEvents).not.toContain('+14155550301');
 
-    // 7. Exhaust Marigold answers_per_day (20) -> 21st message is NOT answered
-    for (let i = 4; i <= 20; i += 1) {
+    // 7. Exhaust Marigold answers_per_day (50) -> 51st message is NOT answered
+    for (let i = 4; i <= 50; i += 1) {
       await sendWaWebhook(`wa-evt-${i}`, '+14155550301', { type: 'text', text: `Question ${i}` });
     }
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(20);
-    await sendWaWebhook('wa-evt-21', '+14155550301', { type: 'text', text: 'Question 21 over limit' });
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(20);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
+    await sendWaWebhook('wa-evt-51', '+14155550301', { type: 'text', text: 'Question 51 over limit' });
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
 
     // 8. Test customer switching Chatter off
     const offRes = await fetch(`${baseUrl}/tools/phone/phones/${marigoldPhoneGuid}/chatter/off`, {
@@ -577,7 +577,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
 
     // Even a 2nd test caller gets no reply while Chatter is off
     await sendWaWebhook('wa-evt-while-off', '+14155550302', { type: 'text', text: 'Hello?' });
-    expect(telnyxMock.sentWhatsAppMessages.length).toBe(20);
+    expect(telnyxMock.sentWhatsAppMessages.length).toBe(50);
   });
 
   it('keeps voice call routing, transfer, Calnode booking, and approve_change synced for Marigold + Lotus simultaneously (A28)', async () => {
@@ -612,7 +612,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     const phoneAfterCall = await waitForPhoneTerminal(baseUrl, marigoldPhoneGuid, CUST_MARIGOLD);
     expect(phoneAfterCall.receptionist_guid).toBeTruthy();
 
-    // Transfer call resolves Priya's number from connect_account without storing numbers in Templates
+    // Transfer call resolves owner's number from connect_account without storing numbers in Templates
     const callsList = (await (
       await fetch(`${baseUrl}/v1/calls`, { headers: { Authorization: `Bearer ${CUST_MARIGOLD}` } })
     ).json()) as { calls: Array<{ call_guid: string }> };
@@ -626,7 +626,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: JSON.stringify({
         instance_guid: phoneAfterCall.receptionist_guid,
         call_guid: callsList.calls[0].call_guid,
-        target_id: 'priya',
+        target_id: 'owner',
       }),
     });
     expect(xferRes.status).toBe(200);
@@ -703,7 +703,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(removed.status).toBe('removed');
     expect(removed.chatter).toBe('off');
     expect(removed.removed_at).toBeTruthy();
-    expect(calnodeMock.events.has('bridal-fitting')).toBe(false);
+    expect(calnodeMock.events.has('first-fitting')).toBe(false);
     expect(telnyxMock.accountNumbers.get(API_KEY_MARIGOLD)?.has(marigoldNumber)).toBe(true); // number stays in Telnyx
     expect(telnyxMock.whatsappConnectedNumbers.get(API_KEY_MARIGOLD)?.has(marigoldNumber)).toBe(true); // WhatsApp stays connected
 
@@ -758,7 +758,24 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       },
       body: rawRem,
     });
-    expect(postRemCall.status).toBe(403);
+    expect(postRemCall.status).toBe(401);
+
+    // Removed Phone receptionist tool call (transfer_call) is refused with phone-not-running
+    const postRemTool = await fetch(`${baseUrl}/v1/tools/transfer-call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sow5-test-tool-secret',
+        'Idempotency-Key': uuidv7(),
+      },
+      body: JSON.stringify({
+        instance_guid: snapPre.receptionist_guid,
+        call_guid: uuidv7(),
+        target_id: 'owner',
+      }),
+    });
+    expect(postRemTool.status).toBe(409);
+    expect(((await postRemTool.json()) as { type: string }).type).toBe('phone-not-running');
 
     // Meanwhile Lotus AI Works front desk (SOW 4) STILL accepts calls & bookings!
     expect(lotusInstanceGuid).toBeTruthy();
@@ -770,7 +787,7 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       body: JSON.stringify({
         api_key: API_KEY_CEDAR,
         agrees_to_charges: true,
-        people: [{ id: 'sanjay', telephone: '+14155550299' }],
+        people: [{ id: 'bookkeeper', telephone: '+14155550299' }],
         test_callers: ['+14155550399'],
       }),
     });
