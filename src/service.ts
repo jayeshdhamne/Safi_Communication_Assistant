@@ -1074,7 +1074,9 @@ export class CommunicationAssistantService {
     }
 
     const direction = typeof payload.direction === 'string' ? payload.direction.toLowerCase() : 'inbound';
-    if (eventType !== 'message.received' || (direction !== 'inbound' && direction !== 'incoming')) {
+    const isMessageReceived =
+      eventType === 'message.received' || eventType === 'whatsapp.message.received';
+    if (!isMessageReceived || (direction !== 'inbound' && direction !== 'incoming')) {
       return { received: true };
     }
 
@@ -1688,15 +1690,33 @@ export class CommunicationAssistantService {
           }
           validateReceptionistTemplate(updatedTemplate);
 
-          const newTemplateRecord = await this.gateway.registerTemplate({
-            bearerToken: params.bearerToken,
-            idempotencyKey: uuidv7(),
-            name: updatedTemplate.name,
-            parentTemplateGuid: oldRec.template_guid,
-            schema: receptionistTemplateSchema,
-            template: updatedTemplate,
-            sourceUri: null,
-          });
+          let newTemplateRecord;
+          try {
+            newTemplateRecord = await this.gateway.registerTemplate({
+              bearerToken: params.bearerToken,
+              idempotencyKey: uuidv7(),
+              name: updatedTemplate.name,
+              parentTemplateGuid: oldRec.template_guid,
+              schema: receptionistTemplateSchema,
+              template: updatedTemplate,
+              sourceUri: null,
+            });
+          } catch (err) {
+            // Operator-set-up Phones registered the initial Template under the operator's token in the Gateway.
+            if (oldRec.phone_guid && err instanceof AppProblemError && err.problem.status === 404) {
+              newTemplateRecord = await this.gateway.registerTemplate({
+                bearerToken: params.bearerToken,
+                idempotencyKey: uuidv7(),
+                name: updatedTemplate.name,
+                parentTemplateGuid: null,
+                schema: receptionistTemplateSchema,
+                template: updatedTemplate,
+                sourceUri: null,
+              });
+            } else {
+              throw err;
+            }
+          }
 
           const created = await this.createReceptionist({
             ownerGuid: params.ownerGuid,

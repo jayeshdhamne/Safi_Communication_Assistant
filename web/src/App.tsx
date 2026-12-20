@@ -96,16 +96,18 @@ interface WhatsAppCodeItem {
 }
 
 interface PhoneReportItem {
+  schema_version: string;
   phone_guid: string;
   customer_guid: string;
   name: string;
   status: string;
-  number: string | null;
-  whatsapp_connected: boolean;
-  chatter: 'off' | 'on';
-  calnode_event: string | null;
-  telnyx_assistant_id: string | null;
-  checks: Record<string, boolean>;
+  time: string;
+  account: { key_held: boolean };
+  number: { country: string; area_code: string | null; in_account: boolean; on_receptionist: boolean };
+  assistant: { in_account: boolean; recording_off: boolean };
+  calendar: { provider: string; event: string; exists: boolean };
+  chatter: { status: 'off' | 'on'; whatsapp_connected: boolean; messages_reach_service: boolean; switched_at: string | null };
+  failure: { step: string; reason: string } | null;
 }
 
 const SESSION_IDLE_TIMEOUT_MS = 8 * 60 * 60 * 1000;
@@ -963,18 +965,28 @@ export default function App() {
                           {rep ? (
                             <div className="item" style={{ background: '#fafafa', marginTop: 8 }}>
                               <div>
-                                <strong>Live Report:</strong> WhatsApp{' '}
-                                <span className={`badge ${rep.whatsapp_connected ? 'ok' : 'warn'}`}>
-                                  {rep.whatsapp_connected ? 'connected' : 'not connected'}
+                                <strong>Live Report ({rep.time}):</strong> WhatsApp{' '}
+                                <span className={`badge ${rep.chatter.whatsapp_connected ? 'ok' : 'warn'}`}>
+                                  {rep.chatter.whatsapp_connected ? 'connected' : 'not connected'}
                                 </span>
                               </div>
-                              <div className="mono">Calnode event: {rep.calnode_event ?? '(none)'}</div>
-                              <div className="mono">Assistant: {rep.telnyx_assistant_id ?? '(none)'}</div>
                               <div className="mono">
-                                Checks:{' '}
-                                {Object.entries(rep.checks)
-                                  .map(([k, v]) => `${k}=${v ? 'ok' : 'no'}`)
-                                  .join(', ')}
+                                Number: {rep.number.country} ({rep.number.area_code ?? 'any'}) · in_account=
+                                {rep.number.in_account ? 'ok' : 'no'}, on_receptionist=
+                                {rep.number.on_receptionist ? 'ok' : 'no'}
+                              </div>
+                              <div className="mono">
+                                Assistant: in_account={rep.assistant.in_account ? 'ok' : 'no'}, recording_off=
+                                {rep.assistant.recording_off ? 'ok' : 'no'}
+                              </div>
+                              <div className="mono">
+                                Calendar ({rep.calendar.provider}): {rep.calendar.event} (exists=
+                                {rep.calendar.exists ? 'ok' : 'no'})
+                              </div>
+                              <div className="mono">
+                                Chatter: {rep.chatter.status} · messages_reach_service=
+                                {rep.chatter.messages_reach_service ? 'ok' : 'no'} · key_held=
+                                {rep.account.key_held ? 'yes' : 'no'}
                               </div>
                             </div>
                           ) : null}
