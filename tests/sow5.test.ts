@@ -644,6 +644,45 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(xferRes.status).toBe(200);
     expect(telnyxMock.actions.some((a) => a.type === 'transfer' && a.detail === '+14155550201')).toBe(true);
 
+    // If transfer Leg B hangs up busy/unanswered before bridging, Leg A receives polite busy message + hangup
+    const legBState = Buffer.from(
+      JSON.stringify({
+        transfer_parent_ccid: 'ccid-marigold-1',
+        call_guid: callsList.calls[0].call_guid,
+        instance_guid: phoneAfterCall.receptionist_guid,
+      }),
+      'utf8',
+    ).toString('base64');
+    const legBHangupPayload = {
+      data: {
+        event_type: 'call.hangup',
+        id: 'evt-marigold-legb-busy',
+        payload: {
+          call_control_id: 'ccid-marigold-legb-1',
+          hangup_cause: 'user_busy',
+          client_state: legBState,
+        },
+      },
+    };
+    const rawLegB = Buffer.from(JSON.stringify(legBHangupPayload), 'utf8');
+    const tsLegB = String(Math.floor(Date.now() / 1000));
+    const sigLegB = signTelnyxWebhook(rawLegB, keyMarigold.privateKey, tsLegB);
+    const legBRes = await fetch(`${baseUrl}/v1/webhooks/telnyx/calls`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'telnyx-signature-ed25519': sigLegB,
+        'telnyx-timestamp': tsLegB,
+      },
+      body: rawLegB,
+    });
+    expect(legBRes.status).toBe(200);
+    expect(
+      telnyxMock.actions.some(
+        (a) => a.type === 'speak_on_active' && a.callControlId === 'ccid-marigold-1' && /busy/i.test(a.detail ?? ''),
+      ),
+    ).toBe(true);
+
     // Propose & approve a change on Marigold's receptionist -> updates Phone's receptionist_guid + Calnode event
     const proposeRes = await fetch(`${baseUrl}/v1/receptionists/${phoneAfterCall.receptionist_guid}/changes`, {
       method: 'POST',
