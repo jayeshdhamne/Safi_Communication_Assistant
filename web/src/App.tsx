@@ -170,9 +170,9 @@ const SETUP_STEP_LABELS: Record<string, string> = {
 };
 
 const QUICK_PROMPTS = [
-  'Show my active receptionists',
-  'Propose a friendlier greeting for my active receptionist',
   'List my recent calls',
+  'Look up receptionist details (paste Instance ID first)',
+  'Propose a friendlier greeting for receptionist (paste Instance ID first)',
 ];
 
 class ApiHttpError extends Error {
@@ -488,9 +488,10 @@ export default function App() {
   // SOW 5 Customer Account state
   const [accountApiKey, setAccountApiKey] = useState<string>('');
   const [showAccountApiKey, setShowAccountApiKey] = useState<boolean>(false);
+  const [showKeyEditor, setShowKeyEditor] = useState<boolean>(false);
   const [agreesToCharges, setAgreesToCharges] = useState<boolean>(false);
   const [accountPeopleRows, setAccountPeopleRows] = useState<Array<{ id: string; telephone: string }>>([]);
-  const [accountTestCallersText, setAccountTestCallersText] = useState<string>('');
+  const [accountTestCallersList, setAccountTestCallersList] = useState<string[]>([]);
   const [quickCallerInput, setQuickCallerInput] = useState<string>('');
   const [accountRecord, setAccountRecord] = useState<AccountRecordItem | null>(null);
   const [accountSaveMsg, setAccountSaveMsg] = useState<string>('');
@@ -499,7 +500,7 @@ export default function App() {
   // SOW 5 Operator & Phone state
   const [operatorAccounts, setOperatorAccounts] = useState<AccountSummaryItem[]>([]);
   const [operatorSearch, setOperatorSearch] = useState<string>('');
-  const [operatorFilter, setOperatorFilter] = useState<'all' | 'ready' | 'whatsapp' | 'live' | 'other'>('all');
+  const [operatorFilter, setOperatorFilter] = useState<'active' | 'ready' | 'whatsapp' | 'live' | 'removed'>('active');
   const [phones, setPhones] = useState<PhoneRecordItem[]>([]);
   const [phoneReports, setPhoneReports] = useState<Record<string, PhoneReportItem>>({});
   const [whatsappCodes, setWhatsappCodes] = useState<Record<string, WhatsAppCodeItem | null>>({});
@@ -635,7 +636,8 @@ export default function App() {
           apiJson<{ test_callers: TestCallerItem[] }>('/v1/test-callers', token),
         ]);
         setMeInfo(meRes);
-        setPhones(phonesRes.phones ?? []);
+        const loadedPhones = phonesRes.phones ?? [];
+        setPhones(loadedPhones);
         setReceptionists(recRes.receptionists ?? []);
         setChanges(chgRes.changes ?? []);
         setOutboundRequests(outRes.requests ?? []);
@@ -648,6 +650,25 @@ export default function App() {
           setOperatorAccounts(acctsRes.accounts ?? []);
         } else {
           setOperatorAccounts([]);
+          const activeToInspect = loadedPhones.filter((p) => p.status === 'running' || p.status === 'making');
+          if (activeToInspect.length > 0) {
+            const entries = await Promise.all(
+              activeToInspect.map(async (p) => {
+                const rep = await apiJson<PhoneReportItem>(
+                  `/tools/phone/phones/${p.phone_guid}/report`,
+                  token,
+                ).catch(() => null);
+                return rep ? ([p.phone_guid, rep] as const) : null;
+              }),
+            );
+            setPhoneReports((prev) => {
+              const next = { ...prev };
+              for (const entry of entries) {
+                if (entry) next[entry[0]] = entry[1];
+              }
+              return next;
+            });
+          }
         }
         setLastUpdatedLabel(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
       } catch (err) {
@@ -718,6 +739,11 @@ export default function App() {
     setOperatorAccounts([]);
     setAccountRecord(null);
     setAccountApiKey('');
+    setShowKeyEditor(false);
+    setAccountTestCallersList([]);
+    setQuickCallerInput('');
+    setAccountPeopleRows([]);
+    setAccountSaveMsg('');
     setTelnyxKey('');
     setTelnyxPubKey('');
   };
@@ -725,16 +751,13 @@ export default function App() {
   const addQuickCaller = () => {
     const raw = quickCallerInput.trim();
     if (!raw) return;
-    const existing = parseCallersText(accountTestCallersText);
     const additions = parseCallersText(raw);
-    const merged = Array.from(new Set([...existing, ...additions]));
-    setAccountTestCallersText(merged.join(', '));
+    setAccountTestCallersList((prev) => Array.from(new Set([...prev, ...additions])));
     setQuickCallerInput('');
   };
 
   const removeQuickCaller = (num: string) => {
-    const remaining = parseCallersText(accountTestCallersText).filter((c) => c !== num);
-    setAccountTestCallersText(remaining.join(', '));
+    setAccountTestCallersList((prev) => prev.filter((c) => c !== num));
   };
 
   const saveConnectedAccount = async (e: React.FormEvent) => {
@@ -752,11 +775,16 @@ export default function App() {
       setAccountSaveMsg('Please tick the billing agreement checkbox before saving.');
       return;
     }
-    const testCallerList = parseCallersText(accountTestCallersText);
+    const pendingInput = parseCallersText(quickCallerInput);
+    const testCallerList = Array.from(new Set([...accountTestCallersList, ...pendingInput]));
     if (testCallerList.length < 1 || testCallerList.length > 20) {
       setAccountSaveIsError(true);
       setAccountSaveMsg('Please add between 1 and 20 Agreed Test Callers in +E.164 format (for example +14155550100).');
       return;
+    }
+    if (pendingInput.length > 0) {
+      setAccountTestCallersList(testCallerList);
+      setQuickCallerInput('');
     }
     const peoplePayload = accountPeopleRows
       .map((r) => ({ id: r.id.trim(), telephone: r.telephone.trim() }))
@@ -778,6 +806,7 @@ export default function App() {
         }),
       });
       setAccountApiKey('');
+      setShowKeyEditor(false);
       setAccountRecord(saved);
       setAccountSaveIsError(false);
       setAccountSaveMsg(
@@ -1069,16 +1098,30 @@ export default function App() {
   const activeReceptionists = useMemo(() => receptionists.filter((r) => r.active), [receptionists]);
   const archivedReceptionists = useMemo(() => receptionists.filter((r) => !r.active), [receptionists]);
 
-  const parsedQuickCallers = useMemo(() => parseCallersText(accountTestCallersText), [accountTestCallersText]);
-
   const isOperator = Boolean(meInfo?.is_operator);
+  const customerActivePhones = useMemo(() => phones.filter((p) => p.status !== 'removed'), [phones]);
+  const customerRemovedPhones = useMemo(() => phones.filter((p) => p.status === 'removed'), [phones]);
   const myActivePhone = useMemo(
-    () => phones.find((p) => p.status === 'running' || p.status === 'making') ?? phones[0] ?? null,
-    [phones],
+    () =>
+      customerActivePhones.find((p) => p.status === 'running' || p.status === 'making') ??
+      customerActivePhones[0] ??
+      null,
+    [customerActivePhones],
   );
   const myActiveReport = myActivePhone ? phoneReports[myActivePhone.phone_guid] : undefined;
+  const activePhoneKeyHeld = useMemo(
+    () => customerActivePhones.some((p) => phoneReports[p.phone_guid]?.account.key_held === true),
+    [customerActivePhones, phoneReports],
+  );
+  const activePhoneKeyMissing = useMemo(
+    () =>
+      customerActivePhones.some(
+        (p) => phoneReports[p.phone_guid] && phoneReports[p.phone_guid].account.key_held === false,
+      ),
+    [customerActivePhones, phoneReports],
+  );
 
-  const step1Done = Boolean(accountRecord?.connected || phones.length > 0);
+  const step1Done = Boolean(accountRecord?.connected || activePhoneKeyHeld);
   const step2Done = Boolean(myActivePhone && myActivePhone.status === 'running');
   const step2Active = Boolean(myActivePhone && myActivePhone.status === 'making') || (step1Done && !myActivePhone);
   const step3Done = Boolean(myActivePhone && myActivePhone.chatter === 'on');
@@ -1089,21 +1132,23 @@ export default function App() {
     const readyForSetup = operatorAccounts.filter((a) => !a.phone_guid).length;
     const whatsappPending = phones.filter((p) => p.status === 'running' && p.chatter === 'off').length;
     const liveChatter = phones.filter((p) => p.status === 'running' && p.chatter === 'on').length;
+    const removedCount = phones.filter((p) => p.status === 'removed').length;
     return {
       totalAccounts: operatorAccounts.length,
       readyForSetup,
       whatsappPending,
       liveChatter,
+      removedCount,
     };
   }, [operatorAccounts, phones]);
 
   const filteredPhones = useMemo(() => {
     const q = operatorSearch.trim().toLowerCase();
     return phones.filter((p) => {
+      if (operatorFilter === 'active' && p.status === 'removed') return false;
       if (operatorFilter === 'whatsapp' && !(p.status === 'running' && p.chatter === 'off')) return false;
       if (operatorFilter === 'live' && !(p.status === 'running' && p.chatter === 'on')) return false;
-      if (operatorFilter === 'other' && p.status !== 'failed' && p.status !== 'removed' && p.status !== 'making')
-        return false;
+      if (operatorFilter === 'removed' && p.status !== 'removed') return false;
       if (operatorFilter === 'ready') return false;
       if (!q) return true;
       return (
@@ -1118,7 +1163,7 @@ export default function App() {
     const q = operatorSearch.trim().toLowerCase();
     return operatorAccounts.filter((a) => {
       if (operatorFilter === 'ready' && a.phone_guid) return false;
-      if (operatorFilter === 'live' || operatorFilter === 'whatsapp' || operatorFilter === 'other') return false;
+      if (operatorFilter === 'live' || operatorFilter === 'whatsapp' || operatorFilter === 'removed') return false;
       if (!q) return true;
       return a.customer_guid.toLowerCase().includes(q);
     });
@@ -1232,13 +1277,32 @@ export default function App() {
   // ---------- Render Phone Health Checklist ----------
   const renderHealthChecklist = (report: PhoneReportItem) => {
     const checks = [
-      { ok: report.account.key_held, label: 'Telnyx API key saved securely' },
-      { ok: report.number.in_account, label: 'Phone number active in Telnyx' },
-      { ok: report.number.on_receptionist, label: 'Number linked to AI receptionist' },
-      { ok: report.assistant.in_account && report.assistant.recording_off, label: 'AI ready (recording off)' },
+      {
+        ok: report.account.key_held,
+        label: report.account.key_held ? 'Telnyx API key saved securely' : 'Telnyx API key missing / disconnected',
+      },
+      {
+        ok: report.number.in_account,
+        label: report.number.in_account ? 'Phone number active in Telnyx' : 'Phone number not in Telnyx account',
+      },
+      {
+        ok: report.number.on_receptionist,
+        label: report.number.on_receptionist
+          ? 'Number linked to AI receptionist'
+          : 'Number not linked to AI receptionist',
+      },
+      {
+        ok: report.assistant.in_account && report.assistant.recording_off,
+        label:
+          report.assistant.in_account && report.assistant.recording_off
+            ? 'AI ready (recording off)'
+            : 'AI receptionist inactive or missing',
+      },
       {
         ok: report.calendar.exists,
-        label: `Calendar ready (${report.calendar.event} on ${report.calendar.provider})`,
+        label: report.calendar.exists
+          ? `Calendar ready (${report.calendar.event} on ${report.calendar.provider})`
+          : `Calendar event missing (${report.calendar.event})`,
       },
       {
         ok: report.chatter.whatsapp_connected,
@@ -1250,7 +1314,9 @@ export default function App() {
       },
       {
         ok: report.chatter.messages_reach_service,
-        label: 'Message webhook connected',
+        label: report.chatter.messages_reach_service
+          ? 'Message webhook connected'
+          : 'Message webhook not connected',
       },
     ];
 
@@ -1333,7 +1399,10 @@ export default function App() {
           <nav className="nav-tabs" aria-label="Workspace sections">
             <button
               type="button"
-              onClick={() => setActiveTab('phone')}
+              onClick={() => {
+                setActiveTab('phone');
+                setActionMsg('');
+              }}
               className={`nav-tab ${activeTab === 'phone' ? 'active' : ''}`}
             >
               <Phone size={15} />
@@ -1342,7 +1411,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('workshop')}
+              onClick={() => {
+                setActiveTab('workshop');
+                setActionMsg('');
+              }}
               className={`nav-tab ${activeTab === 'workshop' ? 'active' : ''}`}
             >
               <Wrench size={15} />
@@ -1352,7 +1424,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setActiveTab('calls')}
+              onClick={() => {
+                setActiveTab('calls');
+                setActionMsg('');
+              }}
               className={`nav-tab ${activeTab === 'calls' ? 'active' : ''}`}
             >
               <Activity size={15} />
@@ -1506,217 +1581,286 @@ export default function App() {
                   )}
                 </div>
 
-                {accountRecord && (
-                  <div className="alert alert-success" style={{ marginBottom: 16 }}>
+                {activePhoneKeyMissing && (
+                  <div className="alert alert-warning" style={{ marginBottom: 16 }}>
                     <div className="alert-body">
-                      <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
                       <div>
-                        <div style={{ fontWeight: 700 }}>Telnyx Account Connected</div>
-                        <div style={{ fontSize: 12, marginTop: 2 }}>
-                          Saved {formatDateTimeHuman(accountRecord.connected_at)} &bull;{' '}
-                          {accountRecord.test_callers} test caller(s) &bull;{' '}
-                          {accountRecord.people.length > 0
-                            ? `Transfer targets: ${accountRecord.people.join(', ')}`
-                            : 'No transfer targets'}
+                        <div style={{ fontWeight: 700 }}>Telnyx API Key Expired or Missing</div>
+                        <div style={{ fontSize: 12.5, marginTop: 2 }}>
+                          Your active phone no longer holds a valid Telnyx API key. Paste a valid key below to restore it.
                         </div>
                       </div>
                     </div>
                   </div>
                 )}
 
-                <form onSubmit={(e) => void saveConnectedAccount(e)}>
-                  <div className="field">
-                    <label className="section-label" htmlFor="cust-api-key">
-                      Telnyx API v2 Key
-                    </label>
-                    <div className="input-wrap">
-                      <input
-                        id="cust-api-key"
-                        type={showAccountApiKey ? 'text' : 'password'}
-                        className="input mono"
-                        placeholder={
-                          accountRecord ? 'Saved securely — paste again only to update' : 'KEY019...'
-                        }
-                        value={accountApiKey}
-                        onChange={(e) => setAccountApiKey(e.target.value)}
-                        autoComplete="off"
-                      />
+                {step1Done && !showKeyEditor && !activePhoneKeyMissing ? (
+                  <div className="stack-md">
+                    <div className="alert alert-success" style={{ marginBottom: 0 }}>
+                      <div className="alert-body">
+                        <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <div>
+                          <div style={{ fontWeight: 700 }}>Telnyx API Key Valid &amp; Connected</div>
+                          <div style={{ fontSize: 12.5, marginTop: 3 }}>
+                            {accountRecord ? (
+                              <>
+                                Saved {formatDateTimeHuman(accountRecord.connected_at)} &bull;{' '}
+                                {accountRecord.test_callers} test caller(s) &bull;{' '}
+                                {accountRecord.people.length > 0
+                                  ? `Transfer targets: ${accountRecord.people.join(', ')}`
+                                  : 'No transfer targets'}
+                              </>
+                            ) : (
+                              'Your Telnyx API key, approved test callers, and transfer numbers are saved securely on the server.'
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {accountTestCallersList.length > 0 && (
+                      <div>
+                        <div className="section-label">Agreed Test Callers Added This Session</div>
+                        <div className="caller-tags" style={{ marginTop: 4 }}>
+                          {accountTestCallersList.map((num) => (
+                            <span key={num} className="caller-tag mono">
+                              {num}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="row-between card-subtle" style={{ padding: '12px 14px' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        Need to change your test callers, transfer numbers, or replace an expired API key?
+                      </div>
                       <button
                         type="button"
-                        className="input-eye-btn"
-                        onClick={() => setShowAccountApiKey((v) => !v)}
-                        aria-label={showAccountApiKey ? 'Hide key' : 'Show key'}
-                      >
-                        {showAccountApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
-                      </button>
-                    </div>
-                    <p className="helper-text">Find this in Telnyx Portal &rarr; Account Settings &rarr; Keys &amp; Credentials.</p>
-                  </div>
-
-                  <div className="field">
-                    <label className="section-label" htmlFor="cust-quick-caller">
-                      Agreed Test Callers (1 to 20 phone numbers)
-                    </label>
-                    <div className="row-gap" style={{ marginBottom: 8 }}>
-                      <input
-                        id="cust-quick-caller"
-                        type="tel"
-                        className="input mono"
-                        style={{ flex: 1 }}
-                        placeholder="Add number in +E.164 format, e.g. +14155550100"
-                        value={quickCallerInput}
-                        onChange={(e) => setQuickCallerInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            addQuickCaller();
-                          }
+                        onClick={() => {
+                          setAccountSaveMsg('');
+                          setShowKeyEditor(true);
                         }}
-                      />
-                      <button type="button" onClick={addQuickCaller} className="btn btn-secondary">
-                        <Plus size={15} />
-                        Add
+                        className="btn btn-secondary btn-sm"
+                      >
+                        <KeyRound size={14} />
+                        Update / Replace Key
                       </button>
                     </div>
-
-                    {parsedQuickCallers.length > 0 && (
-                      <div className="caller-tags" style={{ marginBottom: 8 }}>
-                        {parsedQuickCallers.map((num) => (
-                          <span key={num} className="caller-tag mono">
-                            <span>{num}</span>
-                            <button
-                              type="button"
-                              onClick={() => removeQuickCaller(num)}
-                              aria-label={`Remove ${num}`}
-                            >
-                              <X size={13} />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <textarea
-                      className="textarea mono"
-                      rows={2}
-                      placeholder="+14155550100, +14155550101"
-                      value={accountTestCallersText}
-                      onChange={(e) => setAccountTestCallersText(e.target.value)}
-                    />
-                    <p className="helper-text">Only these phone numbers can receive outbound test calls.</p>
                   </div>
-
-                  <div className="field">
-                    <div className="row-between" style={{ marginBottom: 6 }}>
-                      <label className="section-label" style={{ margin: 0 }}>
-                        Transfer People (optional, up to 5)
-                      </label>
-                      {accountPeopleRows.length < 5 && (
+                ) : (
+                  <form onSubmit={(e) => void saveConnectedAccount(e)}>
+                    {showKeyEditor && step1Done && !activePhoneKeyMissing && (
+                      <div className="row-between" style={{ marginBottom: 12 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                          Update Telnyx Account Settings
+                        </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            setAccountPeopleRows((prev) => [...prev, { id: '', telephone: '' }])
-                          }
-                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            setShowKeyEditor(false);
+                            setAccountApiKey('');
+                            setAccountSaveMsg('');
+                          }}
+                          className="btn btn-ghost btn-sm"
                         >
-                          <Plus size={13} />
-                          Add Person
+                          Cancel
                         </button>
-                      )}
-                    </div>
-                    <p className="helper-text" style={{ marginBottom: 8 }}>
-                      Add real team members callers can be transferred to (for example, ID: <code>owner</code>).
-                    </p>
+                      </div>
+                    )}
 
-                    <div className="stack-sm">
-                      {accountPeopleRows.map((row, idx) => (
-                        <div key={idx} className="person-row">
-                          <input
-                            type="text"
-                            className="input"
-                            placeholder="ID (e.g. owner)"
-                            value={row.id}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setAccountPeopleRows((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, id: val } : r)),
-                              );
-                            }}
-                          />
-                          <input
-                            type="tel"
-                            className="input mono"
-                            placeholder="+14155550199"
-                            value={row.telephone}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setAccountPeopleRows((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, telephone: val } : r)),
-                              );
-                            }}
-                          />
+                    <div className="field">
+                      <label className="section-label" htmlFor="cust-api-key">
+                        Telnyx API v2 Key
+                      </label>
+                      <div className="input-wrap">
+                        <input
+                          id="cust-api-key"
+                          type={showAccountApiKey ? 'text' : 'password'}
+                          className="input mono"
+                          placeholder={
+                            step1Done ? 'Paste your Telnyx API v2 key to verify or replace' : 'KEY019...'
+                          }
+                          value={accountApiKey}
+                          onChange={(e) => setAccountApiKey(e.target.value)}
+                          autoComplete="off"
+                        />
+                        <button
+                          type="button"
+                          className="input-eye-btn"
+                          onClick={() => setShowAccountApiKey((v) => !v)}
+                          aria-label={showAccountApiKey ? 'Hide key' : 'Show key'}
+                        >
+                          {showAccountApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                        </button>
+                      </div>
+                      <p className="helper-text">Find this in Telnyx Portal &rarr; Account Settings &rarr; Keys &amp; Credentials.</p>
+                    </div>
+
+                    <div className="field">
+                      <label className="section-label" htmlFor="cust-quick-caller">
+                        Agreed Test Callers (1 to 20 phone numbers)
+                      </label>
+                      <div className="row-gap" style={{ marginBottom: 6 }}>
+                        <input
+                          id="cust-quick-caller"
+                          type="tel"
+                          className="input mono"
+                          style={{ flex: 1 }}
+                          placeholder="Type +14155550100 (or paste comma-separated) and press Add"
+                          value={quickCallerInput}
+                          onChange={(e) => setQuickCallerInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addQuickCaller();
+                            }
+                          }}
+                        />
+                        <button type="button" onClick={addQuickCaller} className="btn btn-secondary">
+                          <Plus size={15} />
+                          Add
+                        </button>
+                      </div>
+
+                      {accountTestCallersList.length > 0 && (
+                        <div className="caller-tags" style={{ marginBottom: 6 }}>
+                          {accountTestCallersList.map((num) => (
+                            <span key={num} className="caller-tag mono">
+                              <span>{num}</span>
+                              <button
+                                type="button"
+                                onClick={() => removeQuickCaller(num)}
+                                aria-label={`Remove ${num}`}
+                              >
+                                <X size={13} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <p className="helper-text">
+                        Only these numbers can receive outbound test calls or WhatsApp AI replies.
+                        {step1Done && accountTestCallersList.length === 0
+                          ? ' Previously saved numbers stay encrypted on the server; enter the full list you want active when updating.'
+                          : ''}
+                      </p>
+                    </div>
+
+                    <div className="field">
+                      <div className="row-between" style={{ marginBottom: 6 }}>
+                        <label className="section-label" style={{ margin: 0 }}>
+                          Transfer People (optional, up to 5)
+                        </label>
+                        {accountPeopleRows.length < 5 && (
                           <button
                             type="button"
-                            className="btn btn-danger-outline btn-sm"
-                            aria-label="Remove transfer person"
                             onClick={() =>
-                              setAccountPeopleRows((prev) => prev.filter((_, i) => i !== idx))
+                              setAccountPeopleRows((prev) => [...prev, { id: '', telephone: '' }])
                             }
+                            className="btn btn-secondary btn-sm"
                           >
-                            <Trash2 size={14} />
+                            <Plus size={13} />
+                            Add Person
                           </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                        )}
+                      </div>
+                      <p className="helper-text" style={{ marginBottom: 8 }}>
+                        Add real team members callers can be transferred to (for example, ID: <code>owner</code>).
+                      </p>
 
-                  <label className="consent-box">
-                    <input
-                      type="checkbox"
-                      checked={agreesToCharges}
-                      onChange={(e) => setAgreesToCharges(e.target.checked)}
-                    />
-                    <span>
-                      I agree that setting up a Phone orders a telephone number in my Telnyx account, and Telnyx bills
-                      me directly for the number, calls, and WhatsApp messages.
-                    </span>
-                  </label>
-
-                  {accountSaveMsg && (
-                    <div
-                      className={`alert ${accountSaveIsError ? 'alert-error' : 'alert-success'}`}
-                      style={{ marginBottom: 14 }}
-                    >
-                      <div className="alert-body">
-                        {accountSaveIsError ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
-                        <span>{accountSaveMsg}</span>
+                      <div className="stack-sm">
+                        {accountPeopleRows.map((row, idx) => (
+                          <div key={idx} className="person-row">
+                            <input
+                              type="text"
+                              className="input"
+                              placeholder="ID (e.g. owner)"
+                              value={row.id}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAccountPeopleRows((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, id: val } : r)),
+                                );
+                              }}
+                            />
+                            <input
+                              type="tel"
+                              className="input mono"
+                              placeholder="+14155550199"
+                              value={row.telephone}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAccountPeopleRows((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, telephone: val } : r)),
+                                );
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline btn-sm"
+                              aria-label="Remove transfer person"
+                              onClick={() =>
+                                setAccountPeopleRows((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     </div>
-                  )}
 
-                  <button
-                    type="submit"
-                    disabled={busyGuid === 'save-account'}
-                    className="btn btn-primary btn-lg"
-                    style={{ width: '100%' }}
-                  >
-                    {busyGuid === 'save-account' ? (
-                      <>
-                        <RefreshCw size={16} className="spin" />
-                        Saving Account...
-                      </>
-                    ) : accountRecord ? (
-                      'Update Connected Account'
-                    ) : (
-                      'Save & Connect Account'
+                    <label className="consent-box">
+                      <input
+                        type="checkbox"
+                        checked={agreesToCharges}
+                        onChange={(e) => setAgreesToCharges(e.target.checked)}
+                      />
+                      <span>
+                        I agree that setting up a Phone orders a telephone number in my Telnyx account, and Telnyx bills
+                        me directly for the number, calls, and WhatsApp messages.
+                      </span>
+                    </label>
+
+                    {accountSaveMsg && (
+                      <div
+                        className={`alert ${accountSaveIsError ? 'alert-error' : 'alert-success'}`}
+                        style={{ marginBottom: 14 }}
+                      >
+                        <div className="alert-body">
+                          {accountSaveIsError ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+                          <span>{accountSaveMsg}</span>
+                        </div>
+                      </div>
                     )}
-                  </button>
-                </form>
+
+                    <button
+                      type="submit"
+                      disabled={busyGuid === 'save-account'}
+                      className="btn btn-primary btn-lg"
+                      style={{ width: '100%' }}
+                    >
+                      {busyGuid === 'save-account' ? (
+                        <>
+                          <RefreshCw size={16} className="spin" />
+                          Saving Account...
+                        </>
+                      ) : step1Done ? (
+                        'Save Updated Account Settings'
+                      ) : (
+                        'Save & Connect Account'
+                      )}
+                    </button>
+                  </form>
+                )}
               </section>
 
-              {/* Right Column: Step 2 & 3 Phone Line, Live Setup Progress & WhatsApp OTP */}
+              {/* Right Column: Step 2 & 3 Active Phone Line + Collapsed Removed Phones */}
               <section className="stack-md">
-                {phones.length === 0 ? (
+                {customerActivePhones.length === 0 ? (
                   <div className="card">
                     <div className="card-header">
                       <div className="card-title-row">
@@ -1751,7 +1895,7 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  phones.map((ph) => {
+                  customerActivePhones.map((ph) => {
                     const rep = phoneReports[ph.phone_guid];
                     const waCode = whatsappCodes[ph.phone_guid];
                     const waStatus = whatsappCodeStatus[ph.phone_guid];
@@ -1993,6 +2137,57 @@ export default function App() {
                     );
                   })
                 )}
+
+                {customerRemovedPhones.length > 0 && (
+                  <details className="card" style={{ padding: '14px 18px' }}>
+                    <summary
+                      style={{
+                        cursor: 'pointer',
+                        fontWeight: 700,
+                        fontSize: 13.5,
+                        color: 'var(--text-secondary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        listStyle: 'none',
+                      }}
+                    >
+                      <span>Removed / Past Numbers ({customerRemovedPhones.length})</span>
+                      <ChevronDown size={15} />
+                    </summary>
+                    <div className="stack-sm" style={{ marginTop: 12 }}>
+                      {customerRemovedPhones.map((ph) => {
+                        const rep = phoneReports[ph.phone_guid];
+                        return (
+                          <div key={ph.phone_guid} className="card-subtle">
+                            <div className="row-between">
+                              <div>
+                                <div className="row-gap">
+                                  <strong style={{ fontSize: 13.5 }}>{ph.name}</strong>
+                                  <span className="badge badge-slate">Removed (Inactive)</span>
+                                </div>
+                                <div className="helper-text mono" style={{ marginTop: 4 }}>
+                                  {formatPhoneDisplay(ph.number)}
+                                  {ph.removed_at ? ` • Removed ${formatDateTimeHuman(ph.removed_at)}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void loadPhoneReport(ph.phone_guid, true)}
+                                disabled={busyGuid === `report-${ph.phone_guid}`}
+                                className="btn btn-secondary btn-sm"
+                              >
+                                <Activity size={13} />
+                                Snapshot Report
+                              </button>
+                            </div>
+                            {rep && renderHealthChecklist(rep)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
+                )}
               </section>
             </div>
           </>
@@ -2032,11 +2227,11 @@ export default function App() {
               <div className="row-between">
                 <div className="filter-pills">
                   {[
-                    { id: 'all', label: 'All Customers & Phones' },
+                    { id: 'active', label: 'Active Customers & Phones' },
                     { id: 'ready', label: `Ready for Setup (${opStats.readyForSetup})` },
                     { id: 'whatsapp', label: `WhatsApp Off (${opStats.whatsappPending})` },
                     { id: 'live', label: `Live (${opStats.liveChatter})` },
-                    { id: 'other', label: 'Making / Removed' },
+                    { id: 'removed', label: `Removed (${opStats.removedCount})` },
                   ].map((f) => (
                     <button
                       key={f.id}
@@ -2160,7 +2355,7 @@ export default function App() {
                                         : 'badge-slate'
                                 }`}
                               >
-                                {ph.status}
+                                {ph.status === 'removed' ? 'Removed (Inactive)' : ph.status}
                               </span>
                               {ph.status !== 'removed' && (
                                 <span className={`badge ${ph.chatter === 'on' ? 'badge-emerald' : 'badge-amber'}`}>
@@ -2251,6 +2446,57 @@ export default function App() {
                       </div>
                     );
                   })
+                )}
+
+                {customerRemovedPhones.length > 0 && (
+                  <details className="card" style={{ padding: '14px 18px' }}>
+                    <summary
+                      style={{
+                        cursor: 'pointer',
+                        fontWeight: 700,
+                        fontSize: 13.5,
+                        color: 'var(--text-secondary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        listStyle: 'none',
+                      }}
+                    >
+                      <span>Removed / Past Numbers ({customerRemovedPhones.length})</span>
+                      <ChevronDown size={15} />
+                    </summary>
+                    <div className="stack-sm" style={{ marginTop: 12 }}>
+                      {customerRemovedPhones.map((ph) => {
+                        const rep = phoneReports[ph.phone_guid];
+                        return (
+                          <div key={ph.phone_guid} className="card-subtle">
+                            <div className="row-between">
+                              <div>
+                                <div className="row-gap">
+                                  <strong style={{ fontSize: 13.5 }}>{ph.name}</strong>
+                                  <span className="badge badge-slate">Removed (Inactive)</span>
+                                </div>
+                                <div className="helper-text mono" style={{ marginTop: 4 }}>
+                                  {formatPhoneDisplay(ph.number)}
+                                  {ph.removed_at ? ` • Removed ${formatDateTimeHuman(ph.removed_at)}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void loadPhoneReport(ph.phone_guid, true)}
+                                disabled={busyGuid === `report-${ph.phone_guid}`}
+                                className="btn btn-secondary btn-sm"
+                              >
+                                <Activity size={13} />
+                                Snapshot Report
+                              </button>
+                            </div>
+                            {rep && renderHealthChecklist(rep)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
                 )}
               </section>
             </div>
