@@ -1634,7 +1634,7 @@ export default function App() {
 
                     <div className="row-between card-subtle" style={{ padding: '12px 14px' }}>
                       <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        Need to change your test callers, transfer numbers, or replace an expired API key?
+                        Add Voice &amp; WhatsApp test callers, edit transfer numbers, or update your Telnyx key.
                       </div>
                       <button
                         type="button"
@@ -1645,7 +1645,7 @@ export default function App() {
                         className="btn btn-secondary btn-sm"
                       >
                         <KeyRound size={14} />
-                        Update / Replace Key
+                        Edit Test Callers, Transfers &amp; Key
                       </button>
                     </div>
                   </div>
@@ -2701,7 +2701,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Agreed Test Callers */}
+                {/* Outbound Test Callers (Workshop / SOW 4) */}
                 <div className="card">
                   <div className="card-header">
                     <div className="card-title-row">
@@ -2709,8 +2709,10 @@ export default function App() {
                         <Users size={16} />
                       </div>
                       <div>
-                        <h2 className="card-title">Agreed Test Callers ({testCallers.length})</h2>
-                        <p className="card-desc">Approved numbers for outbound test calls.</p>
+                        <h2 className="card-title">Outbound Test Callers — Workshop ({testCallers.length})</h2>
+                        <p className="card-desc">
+                          Used for Workshop outbound test calls &amp; SOW 4 front desk. (For Voice &amp; WhatsApp on your SOW 5 Phone, edit callers under Phone &amp; WhatsApp.)
+                        </p>
                       </div>
                     </div>
                   </div>
