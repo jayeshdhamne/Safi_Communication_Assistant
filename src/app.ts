@@ -161,6 +161,16 @@ export function createApp(deps: {
     }
   });
 
+  app.patch('/tools/phone/account', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const summary = await deps.service.updateConnectedAccountSettings(caller.userGuid, req.body);
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.put('/tools/phone/account', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const caller = await requireCaller(req);
