@@ -40,7 +40,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 interface Receptionist {
   instance_guid: string;
@@ -336,6 +336,129 @@ function CopyButton({
   );
 }
 
+function extractBubbleText(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const el = node as HTMLElement;
+  if (el.tagName === 'BR') return '\n';
+  const inner = Array.from(el.childNodes).map(extractBubbleText).join('');
+  const isBlock = el.tagName === 'P' || el.tagName === 'DIV' || el.tagName === 'LI';
+  return isBlock ? `${inner}\n` : inner;
+}
+
+function renderInlineChat(text: string): ReactNode[] {
+  const tokens = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
+      return (
+        <code key={i} className="chat-code">
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
+      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+    }
+    return tok;
+  });
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const t = line.trim();
+  return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(t);
+}
+
+function splitTableRow(line: string): string[] {
+  const t = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return t.split('|').map((c) => c.trim());
+}
+
+function renderFormattedChatText(raw: string): ReactNode {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Markdown pipe table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && !isTableSeparatorLine(lines[i])) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        <div key={`tbl-${i}`} className="chat-table-wrap">
+          <table className="chat-table">
+            <thead>
+              <tr>
+                {headers.map((h, idx) => (
+                  <th key={idx}>{renderInlineChat(h)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, rIdx) => (
+                <tr key={rIdx}>
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx}>{renderInlineChat(r[cIdx] ?? '')}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Bullet list
+    if (/^[-*]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+        items.push(lines[i].trim().replace(/^[-*]\s+/, ''));
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${i}`} className="chat-list">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInlineChat(item)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Paragraph (collapse consecutive non-table/non-bullet text lines)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !(lines[i].trim().includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) &&
+      !/^[-*]\s+/.test(lines[i].trim())
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      <p key={`p-${i}`} className="chat-para">
+        {renderInlineChat(paraLines.join('\n'))}
+      </p>,
+    );
+  }
+
+  return <div className="chat-formatted">{blocks}</div>;
+}
+
 function UserBubble() {
   return (
     <div className="aui-msg-user">
@@ -346,14 +469,19 @@ function UserBubble() {
 
 function AssistantBubble() {
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [rawText, setRawText] = useState<string>('');
   const [isDotOnly, setIsDotOnly] = useState<boolean>(true);
 
   useEffect(() => {
     const el = contentRef.current;
     if (!el) return;
     const sync = () => {
-      const txt = (el.textContent ?? '').trim();
-      setIsDotOnly(txt === '' || txt === '•' || txt === '●');
+      const extracted = extractBubbleText(el).trim();
+      const dotOnly = extracted === '' || extracted === '•' || extracted === '●';
+      setIsDotOnly(dotOnly);
+      if (!dotOnly) {
+        setRawText(extracted);
+      }
     };
     sync();
     const observer = new MutationObserver(sync);
@@ -363,7 +491,7 @@ function AssistantBubble() {
 
   return (
     <div className="aui-msg-assistant">
-      {isDotOnly && (
+      {isDotOnly ? (
         <div className="aui-thinking-inline" aria-live="polite">
           <span className="typing-dots" aria-hidden="true">
             <span />
@@ -372,8 +500,10 @@ function AssistantBubble() {
           </span>
           <span>Workshop AI is thinking...</span>
         </div>
+      ) : (
+        renderFormattedChatText(rawText)
       )}
-      <div ref={contentRef} className={isDotOnly ? 'aui-hidden-dot' : undefined}>
+      <div ref={contentRef} className="aui-hidden-dot">
         <MessagePrimitive.Content />
       </div>
     </div>
@@ -563,6 +693,7 @@ export default function App() {
   // SOW 5 Operator & Phone state
   const [operatorAccounts, setOperatorAccounts] = useState<AccountSummaryItem[]>([]);
   const [operatorSearch, setOperatorSearch] = useState<string>('');
+  const [receptionistSearch, setReceptionistSearch] = useState<string>('');
   const [operatorFilter, setOperatorFilter] = useState<'active' | 'ready' | 'whatsapp' | 'live' | 'removed'>('active');
   const [phones, setPhones] = useState<PhoneRecordItem[]>([]);
   const [phoneReports, setPhoneReports] = useState<Record<string, PhoneReportItem>>({});
@@ -1279,6 +1410,13 @@ export default function App() {
   const totalPendingApprovals = pendingChanges.length + pendingOutbound.length;
 
   const activeReceptionists = useMemo(() => receptionists.filter((r) => r.active), [receptionists]);
+  const filteredActiveReceptionists = useMemo(() => {
+    const q = receptionistSearch.trim().toLowerCase();
+    if (!q) return activeReceptionists;
+    return activeReceptionists.filter(
+      (r) => r.name.toLowerCase().includes(q) || r.instance_guid.toLowerCase().includes(q),
+    );
+  }, [activeReceptionists, receptionistSearch]);
   const archivedReceptionists = useMemo(() => receptionists.filter((r) => !r.active), [receptionists]);
 
   const isOperator = Boolean(meInfo?.is_operator);
@@ -3021,7 +3159,7 @@ export default function App() {
               />
 
               {/* Right: Active Receptionists, Test Callers & Collapsible Legacy Tools */}
-              <aside className="stack-md">
+              <aside className="workshop-sidebar">
                 {/* Active Receptionists */}
                 <div className="card">
                   <div className="card-header">
@@ -3036,21 +3174,46 @@ export default function App() {
                     </div>
                   </div>
 
-                  {activeReceptionists.length === 0 ? (
+                  {activeReceptionists.length > 4 && (
+                    <div style={{ position: 'relative', marginBottom: 10 }}>
+                      <Search
+                        size={14}
+                        style={{
+                          position: 'absolute',
+                          left: 10,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          color: 'var(--text-muted)',
+                        }}
+                      />
+                      <input
+                        type="text"
+                        className="input"
+                        style={{ paddingLeft: 30, paddingTop: 7, paddingBottom: 7, fontSize: 12.5 }}
+                        placeholder="Filter receptionists by name or ID..."
+                        value={receptionistSearch}
+                        onChange={(e) => setReceptionistSearch(e.target.value)}
+                      />
+                    </div>
+                  )}
+
+                  {filteredActiveReceptionists.length === 0 ? (
                     <div className="card-subtle" style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-                      No active receptionists yet.
+                      {activeReceptionists.length === 0
+                        ? 'No active receptionists yet.'
+                        : 'No matching active receptionists.'}
                     </div>
                   ) : (
-                    <div className="stack-sm">
-                      {activeReceptionists.map((r) => (
-                        <div key={r.instance_guid} className="card-subtle">
+                    <div className="stack-sm scroll-list-receptionists">
+                      {filteredActiveReceptionists.map((r) => (
+                        <div key={r.instance_guid} className="card-subtle" style={{ padding: '10px 12px' }}>
                           <div className="row-between">
                             <div>
                               <div className="row-gap">
-                                <strong style={{ fontSize: 13.5 }}>{r.name}</strong>
+                                <strong style={{ fontSize: 13 }}>{r.name}</strong>
                                 <span className="badge badge-emerald">Active</span>
                               </div>
-                              <div className="helper-text mono" style={{ marginTop: 4 }}>
+                              <div className="helper-text mono" style={{ marginTop: 3 }}>
                                 Instance: {shortId(r.instance_guid)}
                               </div>
                             </div>
@@ -3101,7 +3264,7 @@ export default function App() {
                   </div>
 
                   {testCallers.length > 0 && (
-                    <div className="stack-sm" style={{ marginBottom: 12 }}>
+                    <div className="stack-sm scroll-list-callers" style={{ marginBottom: 12 }}>
                       {testCallers.map((t) => (
                         <div key={t.test_caller_id} className="row-between card-subtle" style={{ padding: '8px 12px' }}>
                           <div>
