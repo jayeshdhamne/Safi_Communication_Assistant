@@ -479,6 +479,7 @@ export default function App() {
   const [actionIsError, setActionIsError] = useState<boolean>(false);
   const [busyGuid, setBusyGuid] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string>('');
 
   // Main navigation & role
@@ -518,6 +519,7 @@ export default function App() {
       }
       setToken('');
       setOwnerEmail('');
+      setInitialLoading(true);
       setAuthError(reason);
     },
     [supabase],
@@ -681,6 +683,7 @@ export default function App() {
           setActionMsg((err as Error).message);
         }
       } finally {
+        setInitialLoading(false);
         if (manual) setIsRefreshing(false);
       }
     },
@@ -731,6 +734,7 @@ export default function App() {
     sessionStorage.removeItem(ACTIVITY_STORAGE_KEY);
     setToken('');
     setOwnerEmail('');
+    setInitialLoading(true);
     setMeInfo(null);
     setPhones([]);
     setPhoneReports({});
@@ -1486,8 +1490,19 @@ export default function App() {
           </div>
         )}
 
+        {/* ==================== INITIAL LOADING STATE ==================== */}
+        {initialLoading ? (
+          <div className="card" style={{ maxWidth: 460, margin: '64px auto', textAlign: 'center', padding: '40px 24px' }}>
+            <RefreshCw size={28} className="spin" style={{ color: 'var(--primary)', marginBottom: 12 }} />
+            <h2 className="card-title" style={{ marginBottom: 6 }}>
+              Loading your workspace...
+            </h2>
+            <p className="card-desc">Checking your Telnyx account, AI phone lines, and WhatsApp status.</p>
+          </div>
+        ) : null}
+
         {/* ==================== TAB 1: PHONE & WHATSAPP ==================== */}
-        {activeTab === 'phone' && !isOperator && (
+        {!initialLoading && activeTab === 'phone' && !isOperator && (
           <>
             {/* Guided 3-Step Onboarding Tracker */}
             <section className="stepper-card">
@@ -2194,7 +2209,7 @@ export default function App() {
         )}
 
         {/* ==================== TAB 1 (OPERATOR): CUSTOMERS & PHONES ==================== */}
-        {activeTab === 'phone' && isOperator && (
+        {!initialLoading && activeTab === 'phone' && isOperator && (
           <>
             {/* Summary Stats Row */}
             <section className="stats-grid">
@@ -2447,64 +2462,13 @@ export default function App() {
                     );
                   })
                 )}
-
-                {customerRemovedPhones.length > 0 && (
-                  <details className="card" style={{ padding: '14px 18px' }}>
-                    <summary
-                      style={{
-                        cursor: 'pointer',
-                        fontWeight: 700,
-                        fontSize: 13.5,
-                        color: 'var(--text-secondary)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        listStyle: 'none',
-                      }}
-                    >
-                      <span>Removed / Past Numbers ({customerRemovedPhones.length})</span>
-                      <ChevronDown size={15} />
-                    </summary>
-                    <div className="stack-sm" style={{ marginTop: 12 }}>
-                      {customerRemovedPhones.map((ph) => {
-                        const rep = phoneReports[ph.phone_guid];
-                        return (
-                          <div key={ph.phone_guid} className="card-subtle">
-                            <div className="row-between">
-                              <div>
-                                <div className="row-gap">
-                                  <strong style={{ fontSize: 13.5 }}>{ph.name}</strong>
-                                  <span className="badge badge-slate">Removed (Inactive)</span>
-                                </div>
-                                <div className="helper-text mono" style={{ marginTop: 4 }}>
-                                  {formatPhoneDisplay(ph.number)}
-                                  {ph.removed_at ? ` • Removed ${formatDateTimeHuman(ph.removed_at)}` : ''}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => void loadPhoneReport(ph.phone_guid, true)}
-                                disabled={busyGuid === `report-${ph.phone_guid}`}
-                                className="btn btn-secondary btn-sm"
-                              >
-                                <Activity size={13} />
-                                Snapshot Report
-                              </button>
-                            </div>
-                            {rep && renderHealthChecklist(rep)}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </details>
-                )}
               </section>
             </div>
           </>
         )}
 
         {/* ==================== TAB 2: WORKSHOP & APPROVALS ==================== */}
-        {activeTab === 'workshop' && (
+        {!initialLoading && activeTab === 'workshop' && (
           <>
             {/* Prominent Human-Only Owner Approvals Banner */}
             {totalPendingApprovals > 0 && (
@@ -2844,7 +2808,7 @@ export default function App() {
         )}
 
         {/* ==================== TAB 3: CALL HISTORY ==================== */}
-        {activeTab === 'calls' && (
+        {!initialLoading && activeTab === 'calls' && (
           <section className="card">
             <div className="card-header">
               <div className="card-title-row">
