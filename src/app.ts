@@ -140,7 +140,27 @@ export function createApp(deps: {
   // SOW 00/14/01: The Phone and Chatter (/tools/phone/*)
   // ===========================================================================
 
-  // 1. connect_account
+  // 1. connect_account + safe non-secret summary & independent test-caller append
+  app.get('/tools/phone/account', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const summary = await deps.service.getCustomerAccountSummary(caller.userGuid);
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/tools/phone/account/test-callers', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const caller = await requireCaller(req);
+      const summary = await deps.service.addAccountTestCallers(caller.userGuid, req.body);
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.put('/tools/phone/account', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const caller = await requireCaller(req);

@@ -990,5 +990,38 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     });
     expect(secretReject.status).toBe(400);
     expect(((await secretReject.json()) as { type: string }).type).toBe('secret-found');
+
+    // 4. Safe account summary & independent test-caller append (never returns api_key or full telephone numbers)
+    const acctGetRes = await fetch(`${baseUrl}/tools/phone/account`, {
+      headers: { Authorization: `Bearer ${CUST_MARIGOLD}` },
+    });
+    expect(acctGetRes.status).toBe(200);
+    const acctBefore = (await acctGetRes.json()) as {
+      connected: boolean;
+      key_held: boolean;
+      test_callers_count: number;
+      masked_test_callers: string[];
+    };
+    expect(acctBefore.connected).toBe(true);
+    expect(acctBefore.key_held).toBe(true);
+    expect(JSON.stringify(acctBefore)).not.toContain('+14155550301');
+    expect(JSON.stringify(acctBefore)).not.toContain(API_KEY_MARIGOLD);
+
+    const appendRes = await fetch(`${baseUrl}/tools/phone/account/test-callers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${CUST_MARIGOLD}`,
+      },
+      body: JSON.stringify({ test_callers: ['+14155550399'] }),
+    });
+    expect(appendRes.status).toBe(200);
+    const acctAfter = (await appendRes.json()) as {
+      test_callers_count: number;
+      masked_test_callers: string[];
+    };
+    expect(acctAfter.test_callers_count).toBe(acctBefore.test_callers_count + 1);
+    expect(acctAfter.masked_test_callers.some((m) => m.endsWith('0399'))).toBe(true);
+    expect(JSON.stringify(acctAfter)).not.toContain('+14155550399');
   });
 });

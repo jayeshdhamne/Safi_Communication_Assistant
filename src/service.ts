@@ -178,6 +178,117 @@ export class CommunicationAssistantService {
   // SOW 00/14/01: The Phone and Chatter Operations
   // ===========================================================================
 
+  private maskPhoneNumber(e164: string): string {
+    const clean = e164.trim();
+    if (clean.length <= 6) return '••••';
+    const prefix = clean.startsWith('+1') ? '+1' : clean.slice(0, 3);
+    return `${prefix} ••••${clean.slice(-4)}`;
+  }
+
+  async getCustomerAccountSummary(customerGuid: string): Promise<{
+    customer_guid: string;
+    connected: boolean;
+    key_held: boolean;
+    connected_at: string | null;
+    people: string[];
+    test_callers_count: number;
+    masked_test_callers: string[];
+  }> {
+    const acct = await this.store.getPhoneAccount(customerGuid);
+    if (!acct || !acct.key_held) {
+      return {
+        customer_guid: customerGuid,
+        connected: false,
+        key_held: false,
+        connected_at: null,
+        people: [],
+        test_callers_count: 0,
+        masked_test_callers: [],
+      };
+    }
+
+    let callers: string[] = [];
+    if (acct.encrypted_test_callers_json) {
+      try {
+        callers = JSON.parse(decryptSecret(acct.encrypted_test_callers_json, this.config.secretEncryptionKey)) as string[];
+      } catch {
+        callers = [];
+      }
+    }
+
+    return {
+      customer_guid: customerGuid,
+      connected: true,
+      key_held: true,
+      connected_at: acct.connected_at,
+      people: acct.people_ids,
+      test_callers_count: callers.length || acct.test_callers_count,
+      masked_test_callers: callers.map((c) => this.maskPhoneNumber(c)),
+    };
+  }
+
+  async addAccountTestCallers(
+    customerGuid: string,
+    rawBody: unknown,
+  ): Promise<{
+    customer_guid: string;
+    connected: boolean;
+    key_held: boolean;
+    connected_at: string | null;
+    people: string[];
+    test_callers_count: number;
+    masked_test_callers: string[];
+  }> {
+    const bodyObj = rawBody && typeof rawBody === 'object' ? (rawBody as { test_callers?: unknown }) : {};
+    if (!Array.isArray(bodyObj.test_callers) || bodyObj.test_callers.length === 0) {
+      throw new AppProblemError('invalid-request', 'Provide at least 1 test caller number in +E.164 format.', 400);
+    }
+
+    const incoming: string[] = [];
+    for (const item of bodyObj.test_callers) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw new AppProblemError('invalid-request', 'Each test caller must be a non-empty +E.164 phone number.', 400);
+      }
+      try {
+        incoming.push(normalizePhoneNumber(item.trim()));
+      } catch {
+        throw new AppProblemError('invalid-request', `Invalid +E.164 phone number: ${item.trim()}`, 400);
+      }
+    }
+
+    const acct = await this.store.getPhoneAccount(customerGuid);
+    if (!acct || !acct.key_held || !acct.encrypted_api_key) {
+      throw new AppProblemError(
+        'account-not-connected',
+        'Connect your Telnyx account before adding test callers.',
+        409,
+      );
+    }
+
+    let existing: string[] = [];
+    if (acct.encrypted_test_callers_json) {
+      try {
+        existing = JSON.parse(decryptSecret(acct.encrypted_test_callers_json, this.config.secretEncryptionKey)) as string[];
+      } catch {
+        existing = [];
+      }
+    }
+
+    const merged = Array.from(new Set([...existing, ...incoming]));
+    if (merged.length > 20) {
+      throw new AppProblemError('invalid-request', 'Maximum of 20 agreed test callers allowed.', 400);
+    }
+
+    await this.store.upsertPhoneAccount({
+      ...acct,
+      encrypted_test_callers_json: encryptSecret(JSON.stringify(merged), this.config.secretEncryptionKey),
+      test_callers_count: merged.length,
+      updated_at: new Date().toISOString(),
+    });
+
+    return this.getCustomerAccountSummary(customerGuid);
+  }
+
   async connectAccount(customerGuid: string, rawBody: unknown): Promise<AccountRecord> {
     const parsed = validateConnectAccountBody(rawBody);
     const apiKey = parsed.api_key.trim();
