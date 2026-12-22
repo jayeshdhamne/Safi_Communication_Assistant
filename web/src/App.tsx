@@ -1001,7 +1001,11 @@ export default function App() {
     try {
       await apiJson('/v1/test-callers', token, {
         method: 'POST',
-        body: JSON.stringify({ label: callerLabel.trim(), phone_number: callerPhone.trim() }),
+        body: JSON.stringify({
+          label: callerLabel.trim(),
+          phone_number: callerPhone.trim(),
+          agreed_in_writing: true,
+        }),
       });
       setCallerLabel('');
       setCallerPhone('');
@@ -1028,13 +1032,13 @@ export default function App() {
     setActionMsg('');
     try {
       const parsed = JSON.parse(templateJsonText) as unknown;
-      const res = await apiJson<{ template_guid: string }>('/v1/templates/register', token, {
+      const res = await apiJson<{ guid: string }>('/v1/templates/register', token, {
         method: 'POST',
-        body: JSON.stringify(parsed),
+        body: JSON.stringify({ template: parsed }),
       });
-      setRegisteredTemplateGuid(res.template_guid);
+      setRegisteredTemplateGuid(res.guid);
       setActionIsError(false);
-      setActionMsg(`Template registered: ${res.template_guid}`);
+      setActionMsg(`Template registered: ${res.guid}`);
     } catch (err) {
       if (err instanceof ApiHttpError && err.status === 401) {
         await expireSession();
