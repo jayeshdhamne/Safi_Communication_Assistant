@@ -100,6 +100,16 @@ interface AccountRecordItem {
   test_callers: number;
 }
 
+interface AccountClientSummary {
+  customer_guid: string;
+  connected: boolean;
+  key_held: boolean;
+  connected_at: string | null;
+  people: string[];
+  test_callers_count: number;
+  masked_test_callers: string[];
+}
+
 interface AccountSummaryItem {
   customer_guid: string;
   connected_at: string;
@@ -512,6 +522,9 @@ export default function App() {
   const [accountTestCallersList, setAccountTestCallersList] = useState<string[]>([]);
   const [quickCallerInput, setQuickCallerInput] = useState<string>('');
   const [accountRecord, setAccountRecord] = useState<AccountRecordItem | null>(null);
+  const [accountSummary, setAccountSummary] = useState<AccountClientSummary | null>(null);
+  const [independentCallerInput, setIndependentCallerInput] = useState<string>('');
+  const [independentCallerMsg, setIndependentCallerMsg] = useState<{ text: string; isError: boolean } | null>(null);
   const [accountSaveMsg, setAccountSaveMsg] = useState<string>('');
   const [accountSaveIsError, setAccountSaveIsError] = useState<boolean>(false);
 
@@ -663,26 +676,30 @@ export default function App() {
         setCalls(callRes.calls ?? []);
         setTestCallers(tcRes.test_callers ?? []);
         if (meRes.is_operator) {
+          setAccountSummary(null);
           const acctsRes = await apiJson<{ accounts: AccountSummaryItem[] }>('/tools/phone/accounts', token).catch(
             () => ({ accounts: [] as AccountSummaryItem[] }),
           );
           setOperatorAccounts(acctsRes.accounts ?? []);
         } else {
           setOperatorAccounts([]);
-          const activeToInspect = loadedPhones.filter((p) => p.status === 'running' || p.status === 'making');
-          if (activeToInspect.length > 0) {
-            const entries = await Promise.all(
-              activeToInspect.map(async (p) => {
+          const [acctSummaryRes, ...reportEntries] = await Promise.all([
+            apiJson<AccountClientSummary>('/tools/phone/account', token).catch(() => null),
+            ...loadedPhones
+              .filter((p) => p.status === 'running' || p.status === 'making')
+              .map(async (p) => {
                 const rep = await apiJson<PhoneReportItem>(
                   `/tools/phone/phones/${p.phone_guid}/report`,
                   token,
                 ).catch(() => null);
                 return rep ? ([p.phone_guid, rep] as const) : null;
               }),
-            );
+          ]);
+          setAccountSummary(acctSummaryRes);
+          if (reportEntries.length > 0) {
             setPhoneReports((prev) => {
               const next = { ...prev };
-              for (const entry of entries) {
+              for (const entry of reportEntries) {
                 if (entry) next[entry[0]] = entry[1];
               }
               return next;
@@ -759,6 +776,9 @@ export default function App() {
     setWhatsappCodeStatus({});
     setOperatorAccounts([]);
     setAccountRecord(null);
+    setAccountSummary(null);
+    setIndependentCallerInput('');
+    setIndependentCallerMsg(null);
     setAccountApiKey('');
     setShowKeyEditor(false);
     setAccountTestCallersList([]);
@@ -779,6 +799,43 @@ export default function App() {
 
   const removeQuickCaller = (num: string) => {
     setAccountTestCallersList((prev) => prev.filter((c) => c !== num));
+  };
+
+  const appendAccountTestCallers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIndependentCallerMsg(null);
+    const additions = parseCallersText(independentCallerInput);
+    if (additions.length === 0) {
+      setIndependentCallerMsg({
+        text: 'Enter at least 1 phone number in +E.164 format (for example +919876543210).',
+        isError: true,
+      });
+      return;
+    }
+    setBusyGuid('append-test-callers');
+    try {
+      const updated = await apiJson<AccountClientSummary>('/tools/phone/account/test-callers', token, {
+        method: 'POST',
+        body: JSON.stringify({ test_callers: additions }),
+      });
+      setAccountSummary(updated);
+      setIndependentCallerInput('');
+      setIndependentCallerMsg({
+        text: `Saved! You now have ${updated.test_callers_count} approved test caller(s) for Voice & WhatsApp.`,
+        isError: false,
+      });
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        await expireSession();
+        return;
+      }
+      setIndependentCallerMsg({
+        text: friendlyErrorText(err, 'Could not add test caller.'),
+        isError: true,
+      });
+    } finally {
+      setBusyGuid(null);
+    }
   };
 
   const saveConnectedAccount = async (e: React.FormEvent) => {
@@ -1146,7 +1203,7 @@ export default function App() {
     [customerActivePhones, phoneReports],
   );
 
-  const step1Done = Boolean(accountRecord?.connected || activePhoneKeyHeld);
+  const step1Done = Boolean(accountRecord?.connected || accountSummary?.key_held || activePhoneKeyHeld);
   const step2Done = Boolean(myActivePhone && myActivePhone.status === 'running');
   const step2Active = Boolean(myActivePhone && myActivePhone.status === 'making') || (step1Done && !myActivePhone);
   const step3Done = Boolean(myActivePhone && myActivePhone.chatter === 'on');
@@ -1639,13 +1696,14 @@ export default function App() {
                         <div>
                           <div style={{ fontWeight: 700 }}>Telnyx API Key Valid &amp; Connected</div>
                           <div style={{ fontSize: 12.5, marginTop: 3 }}>
-                            {accountRecord ? (
+                            {accountSummary || accountRecord ? (
                               <>
-                                Saved {formatDateTimeHuman(accountRecord.connected_at)} &bull;{' '}
-                                {accountRecord.test_callers} test caller(s) &bull;{' '}
-                                {accountRecord.people.length > 0
-                                  ? `Transfer targets: ${accountRecord.people.join(', ')}`
-                                  : 'No transfer targets'}
+                                Connected{' '}
+                                {formatDateTimeHuman(accountSummary?.connected_at ?? accountRecord?.connected_at)} &bull;{' '}
+                                {accountSummary?.test_callers_count ?? accountRecord?.test_callers ?? 0} test caller(s)
+                                {(accountSummary?.people ?? accountRecord?.people ?? []).length > 0
+                                  ? ` • Transfer targets: ${(accountSummary?.people ?? accountRecord?.people ?? []).join(', ')}`
+                                  : ' • No transfer targets'}
                               </>
                             ) : (
                               'Your Telnyx API key, approved test callers, and transfer numbers are saved securely on the server.'
@@ -1655,22 +1713,66 @@ export default function App() {
                       </div>
                     </div>
 
-                    {accountTestCallersList.length > 0 && (
-                      <div>
-                        <div className="section-label">Agreed Test Callers Added This Session</div>
-                        <div className="caller-tags" style={{ marginTop: 4 }}>
-                          {accountTestCallersList.map((num) => (
-                            <span key={num} className="caller-tag mono">
-                              {num}
+                    {/* Saved Masked Test Callers + Independent Add Form (No API Key Required) */}
+                    <div className="card-subtle" style={{ padding: '14px' }}>
+                      <div className="row-between" style={{ marginBottom: 8 }}>
+                        <span className="section-label" style={{ margin: 0 }}>
+                          Approved Voice &amp; WhatsApp Test Callers (
+                          {accountSummary?.test_callers_count ?? accountRecord?.test_callers ?? 0}/20)
+                        </span>
+                        <span className="badge badge-slate">Saved permanently</span>
+                      </div>
+
+                      {accountSummary && accountSummary.masked_test_callers.length > 0 && (
+                        <div className="caller-tags" style={{ marginTop: 0, marginBottom: 10 }}>
+                          {accountSummary.masked_test_callers.map((masked, idx) => (
+                            <span key={`${masked}-${idx}`} className="caller-tag mono">
+                              {masked}
                             </span>
                           ))}
                         </div>
-                      </div>
-                    )}
+                      )}
+
+                      <form onSubmit={(e) => void appendAccountTestCallers(e)}>
+                        <div className="row-gap">
+                          <input
+                            type="tel"
+                            className="input mono"
+                            style={{ flex: 1 }}
+                            placeholder="Add new number, e.g. +919876543210"
+                            value={independentCallerInput}
+                            onChange={(e) => setIndependentCallerInput(e.target.value)}
+                          />
+                          <button
+                            type="submit"
+                            disabled={busyGuid === 'append-test-callers'}
+                            className="btn btn-primary"
+                          >
+                            <Plus size={15} />
+                            {busyGuid === 'append-test-callers' ? 'Adding...' : 'Add Test Caller'}
+                          </button>
+                        </div>
+                        <p className="helper-text">
+                          Adds directly to your saved list without needing your Telnyx API key again.
+                        </p>
+                      </form>
+
+                      {independentCallerMsg && (
+                        <div
+                          className={`alert ${independentCallerMsg.isError ? 'alert-error' : 'alert-success'}`}
+                          style={{ marginTop: 10, marginBottom: 0 }}
+                        >
+                          <div className="alert-body">
+                            {independentCallerMsg.isError ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
+                            <span>{independentCallerMsg.text}</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
 
                     <div className="row-between card-subtle" style={{ padding: '12px 14px' }}>
                       <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        Add Voice &amp; WhatsApp test callers, edit transfer numbers, or update your Telnyx key.
+                        Need to replace an expired Telnyx API key, change transfer numbers, or reset the full list?
                       </div>
                       <button
                         type="button"
@@ -1681,7 +1783,7 @@ export default function App() {
                         className="btn btn-secondary btn-sm"
                       >
                         <KeyRound size={14} />
-                        Edit Test Callers, Transfers &amp; Key
+                        Replace API Key / Edit Transfers
                       </button>
                     </div>
                   </div>
