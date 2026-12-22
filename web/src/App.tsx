@@ -106,6 +106,7 @@ interface AccountClientSummary {
   key_held: boolean;
   connected_at: string | null;
   people: string[];
+  masked_people: Array<{ id: string; masked: string }>;
   test_callers_count: number;
   masked_test_callers: string[];
 }
@@ -1954,11 +1955,13 @@ export default function App() {
                           <div className="section-label" style={{ margin: 0 }}>
                             Transfer People ({(accountSummary?.people ?? accountRecord?.people ?? []).length}/5)
                           </div>
-                          <div className="helper-text" style={{ marginTop: 2 }}>
-                            {(accountSummary?.people ?? accountRecord?.people ?? []).length > 0
-                              ? `Active IDs: ${(accountSummary?.people ?? accountRecord?.people ?? []).join(', ')}`
-                              : 'No transfer numbers configured yet.'}
-                          </div>
+                          {(accountSummary?.masked_people?.length ?? 0) === 0 && (
+                            <div className="helper-text" style={{ marginTop: 2 }}>
+                              {(accountSummary?.people ?? accountRecord?.people ?? []).length > 0
+                                ? `Active IDs: ${(accountSummary?.people ?? accountRecord?.people ?? []).join(', ')}`
+                                : 'No transfer numbers configured yet.'}
+                            </div>
+                          )}
                         </div>
                         {!showTransferEditor && (
                           <button
@@ -1982,6 +1985,16 @@ export default function App() {
                           </button>
                         )}
                       </div>
+
+                      {accountSummary && accountSummary.masked_people.length > 0 && (
+                        <div className="caller-tags" style={{ marginTop: 8, marginBottom: 4 }}>
+                          {accountSummary.masked_people.map((mp) => (
+                            <span key={mp.id} className="caller-tag mono">
+                              <strong>{mp.id}:</strong> {mp.masked}
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
                       {transferSaveMsg && !showTransferEditor && (
                         <div

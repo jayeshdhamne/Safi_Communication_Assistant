@@ -1036,9 +1036,13 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(patchPeopleRes.status).toBe(200);
     const patchedPeople = (await patchPeopleRes.json()) as {
       people: string[];
+      masked_people: Array<{ id: string; masked: string }>;
       test_callers_count: number;
     };
     expect(patchedPeople.people).toEqual(['owner']);
+    expect(patchedPeople.masked_people[0]?.id).toBe('owner');
+    expect(patchedPeople.masked_people[0]?.masked.endsWith('0205')).toBe(true);
+    expect(JSON.stringify(patchedPeople)).not.toContain('+14155550205');
     expect(patchedPeople.test_callers_count).toBe(acctAfter.test_callers_count);
 
     const patchKeyRes = await fetch(`${baseUrl}/tools/phone/account`, {
