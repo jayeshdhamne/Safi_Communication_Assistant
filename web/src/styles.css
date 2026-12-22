@@ -53,9 +53,15 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   line-height: 1.5;
+}
+
+.mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 button,
@@ -724,6 +730,24 @@ textarea {
   align-items: start;
 }
 
+.workshop-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.scroll-list-receptionists {
+  max-height: 310px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.scroll-list-callers {
+  max-height: 195px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
 .stack-sm {
   display: flex;
   flex-direction: column;
@@ -997,7 +1021,7 @@ textarea {
   box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
-  height: 700px;
+  height: clamp(640px, calc(100vh - 150px), 840px);
 }
 
 .chat-header {
@@ -1072,16 +1096,88 @@ textarea {
 
 .aui-msg-assistant {
   align-self: flex-start;
-  max-width: 86%;
+  max-width: 94%;
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);
-  padding: 12px 15px;
+  padding: 13px 16px;
   border-radius: 14px 14px 14px 4px;
   font-size: 13.5px;
   line-height: 1.55;
-  white-space: pre-wrap;
   box-shadow: var(--shadow-xs);
+}
+
+.chat-formatted {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-para {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.chat-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.chat-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  margin: 4px 0;
+}
+
+.chat-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-table th {
+  text-align: left;
+  padding: 8px 11px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.chat-table td {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.chat-table tr:last-child td {
+  border-bottom: none;
+}
+
+.chat-table tr:hover td {
+  background: var(--surface-hover);
 }
 
 .aui-composer {
