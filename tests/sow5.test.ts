@@ -1023,5 +1023,38 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
     expect(acctAfter.test_callers_count).toBe(acctBefore.test_callers_count + 1);
     expect(acctAfter.masked_test_callers.some((m) => m.endsWith('0388'))).toBe(true);
     expect(JSON.stringify(acctAfter)).not.toContain('+14155550388');
+
+    // PATCH /tools/phone/account updates people OR replaces api_key independently without wiping test callers
+    const patchPeopleRes = await fetch(`${baseUrl}/tools/phone/account`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${CUST_CEDAR}`,
+      },
+      body: JSON.stringify({ people: [{ id: 'owner', telephone: '+14155550205' }] }),
+    });
+    expect(patchPeopleRes.status).toBe(200);
+    const patchedPeople = (await patchPeopleRes.json()) as {
+      people: string[];
+      test_callers_count: number;
+    };
+    expect(patchedPeople.people).toEqual(['owner']);
+    expect(patchedPeople.test_callers_count).toBe(acctAfter.test_callers_count);
+
+    const patchKeyRes = await fetch(`${baseUrl}/tools/phone/account`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${CUST_CEDAR}`,
+      },
+      body: JSON.stringify({ api_key: API_KEY_CEDAR }),
+    });
+    expect(patchKeyRes.status).toBe(200);
+    const patchedKey = (await patchKeyRes.json()) as {
+      key_held: boolean;
+      test_callers_count: number;
+    };
+    expect(patchedKey.key_held).toBe(true);
+    expect(patchedKey.test_callers_count).toBe(acctAfter.test_callers_count);
   });
 });

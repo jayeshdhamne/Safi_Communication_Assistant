@@ -289,6 +289,118 @@ export class CommunicationAssistantService {
     return this.getCustomerAccountSummary(customerGuid);
   }
 
+  private parsePeopleList(
+    rawPeople: unknown,
+  ): { peopleMap: Record<string, string>; peopleIds: string[] } {
+    if (!Array.isArray(rawPeople) || rawPeople.length > 5) {
+      throw new AppProblemError('invalid-request', 'people must be an array of at most 5 entries.', 400);
+    }
+    const peopleMap: Record<string, string> = {};
+    const peopleIds: string[] = [];
+    const seen = new Set<string>();
+    for (const item of rawPeople) {
+      if (!item || typeof item !== 'object') {
+        throw new AppProblemError('invalid-request', 'Each transfer person must have id and telephone.', 400);
+      }
+      const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id.trim() : '';
+      const rawTel =
+        typeof (item as { telephone?: unknown }).telephone === 'string'
+          ? (item as { telephone: string }).telephone.trim()
+          : '';
+      if (!id || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+        throw new AppProblemError(
+          'invalid-request',
+          'Transfer person id must be 1-32 lowercase letters, digits, _ or -.',
+          400,
+        );
+      }
+      if (seen.has(id)) {
+        throw new AppProblemError('invalid-request', `Duplicate person id "${id}" in people.`, 400);
+      }
+      seen.add(id);
+      try {
+        peopleMap[id] = normalizePhoneNumber(rawTel);
+      } catch {
+        throw new AppProblemError('invalid-request', `Invalid +E.164 phone number for "${id}".`, 400);
+      }
+      peopleIds.push(id);
+    }
+    return { peopleMap, peopleIds };
+  }
+
+  async updateConnectedAccountSettings(
+    customerGuid: string,
+    rawBody: unknown,
+  ): Promise<{
+    customer_guid: string;
+    connected: boolean;
+    key_held: boolean;
+    connected_at: string | null;
+    people: string[];
+    test_callers_count: number;
+    masked_test_callers: string[];
+  }> {
+    const acct = await this.store.getPhoneAccount(customerGuid);
+    if (!acct || (!acct.key_held && !acct.connected_at)) {
+      throw new AppProblemError('account-not-connected', 'Connect your Telnyx account first.', 409);
+    }
+
+    const body = rawBody && typeof rawBody === 'object' ? (rawBody as { api_key?: unknown; people?: unknown }) : {};
+    const hasKey = typeof body.api_key === 'string' && body.api_key.trim().length > 0;
+    const hasPeople = body.people !== undefined;
+    if (!hasKey && !hasPeople) {
+      throw new AppProblemError('invalid-request', 'Provide api_key or people to update.', 400);
+    }
+
+    let nextEncryptedApiKey = acct.encrypted_api_key;
+    let nextEncryptedPublicKey = acct.encrypted_public_key;
+    let nextKeyHeld = acct.key_held;
+
+    if (hasKey) {
+      const apiKey = (body.api_key as string).trim();
+      let keyCheck: { valid: boolean; publicKey: string | null };
+      try {
+        keyCheck = await this.telnyx.verifyAccountKey(apiKey);
+      } catch {
+        keyCheck = { valid: false, publicKey: null };
+      }
+      if (!keyCheck.valid) {
+        throw new AppProblemError('key-refused', 'Telnyx did not accept the API key. Nothing was stored.', 422);
+      }
+      nextEncryptedApiKey = encryptSecret(apiKey, this.config.secretEncryptionKey);
+      nextEncryptedPublicKey = keyCheck.publicKey
+        ? encryptSecret(keyCheck.publicKey, this.config.secretEncryptionKey)
+        : null;
+      nextKeyHeld = true;
+    }
+
+    let nextEncryptedPeopleJson = acct.encrypted_people_json;
+    let nextPeopleIds = acct.people_ids;
+    if (hasPeople) {
+      if (!nextKeyHeld || !nextEncryptedApiKey) {
+        throw new AppProblemError('account-not-connected', 'Telnyx API key must be connected first.', 409);
+      }
+      const parsedPeople = this.parsePeopleList(body.people);
+      nextEncryptedPeopleJson = encryptSecret(
+        JSON.stringify(parsedPeople.peopleMap),
+        this.config.secretEncryptionKey,
+      );
+      nextPeopleIds = parsedPeople.peopleIds;
+    }
+
+    await this.store.upsertPhoneAccount({
+      ...acct,
+      encrypted_api_key: nextEncryptedApiKey,
+      encrypted_public_key: nextEncryptedPublicKey,
+      encrypted_people_json: nextEncryptedPeopleJson,
+      people_ids: nextPeopleIds,
+      key_held: nextKeyHeld,
+      updated_at: new Date().toISOString(),
+    });
+
+    return this.getCustomerAccountSummary(customerGuid);
+  }
+
   async connectAccount(customerGuid: string, rawBody: unknown): Promise<AccountRecord> {
     const parsed = validateConnectAccountBody(rawBody);
     const apiKey = parsed.api_key.trim();

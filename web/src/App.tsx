@@ -40,7 +40,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 interface Receptionist {
   instance_guid: string;
@@ -335,6 +335,55 @@ function CopyButton({
   );
 }
 
+function UserBubble() {
+  return (
+    <div className="aui-msg-user">
+      <MessagePrimitive.Content />
+    </div>
+  );
+}
+
+function AssistantBubble() {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [isDotOnly, setIsDotOnly] = useState<boolean>(true);
+
+  useEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const sync = () => {
+      const txt = (el.textContent ?? '').trim();
+      setIsDotOnly(txt === '' || txt === '•' || txt === '●');
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div className="aui-msg-assistant">
+      {isDotOnly && (
+        <div className="aui-thinking-inline" aria-live="polite">
+          <span className="typing-dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+          <span>Workshop AI is thinking...</span>
+        </div>
+      )}
+      <div ref={contentRef} className={isDotOnly ? 'aui-hidden-dot' : undefined}>
+        <MessagePrimitive.Content />
+      </div>
+    </div>
+  );
+}
+
+const CHAT_MESSAGE_COMPONENTS = {
+  UserMessage: UserBubble,
+  AssistantMessage: AssistantBubble,
+};
+
 function WorkshopChat(props: {
   token: string;
   onAfterTurn: () => void;
@@ -426,36 +475,13 @@ function WorkshopChat(props: {
 
       <AssistantRuntimeProvider runtime={runtime}>
         <ThreadPrimitive.Root className="aui-thread">
-          <ThreadPrimitive.Viewport className={`aui-viewport ${chatPending ? 'is-thinking' : ''}`}>
+          <ThreadPrimitive.Viewport className="aui-viewport">
             <ThreadPrimitive.Empty>
               <div className="aui-msg-assistant">
                 Hi! I&apos;m your Communication Assistant Workshop AI. Ask me to view your active receptionists, propose a greeting or business-knowledge update, request a test outbound call, or review recent calls. Any change I propose stays in Pending Approvals until you click Approve.
               </div>
             </ThreadPrimitive.Empty>
-            <ThreadPrimitive.Messages
-              components={{
-                UserMessage: () => (
-                  <div className="aui-msg-user">
-                    <MessagePrimitive.Content />
-                  </div>
-                ),
-                AssistantMessage: () => (
-                  <div className="aui-msg-assistant">
-                    <MessagePrimitive.Content />
-                  </div>
-                ),
-              }}
-            />
-            {chatPending && (
-              <div className="aui-msg-thinking" aria-live="polite">
-                <span className="typing-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                <span>Workshop AI is thinking...</span>
-              </div>
-            )}
+            <ThreadPrimitive.Messages components={CHAT_MESSAGE_COMPONENTS} />
           </ThreadPrimitive.Viewport>
           <ComposerPrimitive.Root className="aui-composer">
             <ComposerPrimitive.Input
@@ -517,6 +543,11 @@ export default function App() {
   const [accountApiKey, setAccountApiKey] = useState<string>('');
   const [showAccountApiKey, setShowAccountApiKey] = useState<boolean>(false);
   const [showKeyEditor, setShowKeyEditor] = useState<boolean>(false);
+  const [showTransferEditor, setShowTransferEditor] = useState<boolean>(false);
+  const [replaceApiKeyInput, setReplaceApiKeyInput] = useState<string>('');
+  const [showReplaceApiKey, setShowReplaceApiKey] = useState<boolean>(false);
+  const [replaceKeyMsg, setReplaceKeyMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [transferSaveMsg, setTransferSaveMsg] = useState<{ text: string; isError: boolean } | null>(null);
   const [agreesToCharges, setAgreesToCharges] = useState<boolean>(false);
   const [accountPeopleRows, setAccountPeopleRows] = useState<Array<{ id: string; telephone: string }>>([]);
   const [accountTestCallersList, setAccountTestCallersList] = useState<string[]>([]);
@@ -781,6 +812,10 @@ export default function App() {
     setIndependentCallerMsg(null);
     setAccountApiKey('');
     setShowKeyEditor(false);
+    setShowTransferEditor(false);
+    setReplaceApiKeyInput('');
+    setReplaceKeyMsg(null);
+    setTransferSaveMsg(null);
     setAccountTestCallersList([]);
     setQuickCallerInput('');
     setAccountPeopleRows([]);
@@ -833,6 +868,71 @@ export default function App() {
         text: friendlyErrorText(err, 'Could not add test caller.'),
         isError: true,
       });
+    } finally {
+      setBusyGuid(null);
+    }
+  };
+
+  const replaceAccountApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReplaceKeyMsg(null);
+    if (!replaceApiKeyInput.trim()) {
+      setReplaceKeyMsg({ text: 'Paste your new Telnyx API v2 key.', isError: true });
+      return;
+    }
+    setBusyGuid('replace-api-key');
+    try {
+      const updated = await apiJson<AccountClientSummary>('/tools/phone/account', token, {
+        method: 'PATCH',
+        body: JSON.stringify({ api_key: replaceApiKeyInput.trim() }),
+      });
+      setReplaceApiKeyInput('');
+      setAccountSummary(updated);
+      setShowKeyEditor(false);
+      setReplaceKeyMsg({ text: 'Telnyx API key updated securely.', isError: false });
+      await refreshAll(false);
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        await expireSession();
+        return;
+      }
+      setReplaceKeyMsg({ text: friendlyErrorText(err, 'Could not replace Telnyx API key.'), isError: true });
+    } finally {
+      setBusyGuid(null);
+    }
+  };
+
+  const saveTransferPeopleOnly = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTransferSaveMsg(null);
+    const peoplePayload = accountPeopleRows
+      .map((r) => ({ id: r.id.trim(), telephone: r.telephone.trim() }))
+      .filter((r) => r.id.length > 0 || r.telephone.length > 0);
+    if (peoplePayload.some((p) => !p.id || !p.telephone)) {
+      setTransferSaveMsg({
+        text: 'Each transfer person needs both a short ID (like owner) and a +E.164 phone number.',
+        isError: true,
+      });
+      return;
+    }
+    setBusyGuid('save-transfers');
+    try {
+      const updated = await apiJson<AccountClientSummary>('/tools/phone/account', token, {
+        method: 'PATCH',
+        body: JSON.stringify({ people: peoplePayload }),
+      });
+      setAccountSummary(updated);
+      setShowTransferEditor(false);
+      setTransferSaveMsg({
+        text: `Saved ${updated.people.length} transfer person(s). Existing test callers & API key were kept.`,
+        isError: false,
+      });
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        await expireSession();
+        return;
+      }
+      setTransferSaveMsg({ text: friendlyErrorText(err, 'Could not update transfer people.'), isError: true });
     } finally {
       setBusyGuid(null);
     }
@@ -1688,32 +1788,109 @@ export default function App() {
                   </div>
                 )}
 
-                {step1Done && !showKeyEditor && !activePhoneKeyMissing ? (
+                {step1Done && !activePhoneKeyMissing ? (
                   <div className="stack-md">
-                    <div className="alert alert-success" style={{ marginBottom: 0 }}>
-                      <div className="alert-body">
-                        <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 1 }} />
-                        <div>
-                          <div style={{ fontWeight: 700 }}>Telnyx API Key Valid &amp; Connected</div>
-                          <div style={{ fontSize: 12.5, marginTop: 3 }}>
-                            {accountSummary || accountRecord ? (
-                              <>
-                                Connected{' '}
-                                {formatDateTimeHuman(accountSummary?.connected_at ?? accountRecord?.connected_at)} &bull;{' '}
-                                {accountSummary?.test_callers_count ?? accountRecord?.test_callers ?? 0} test caller(s)
-                                {(accountSummary?.people ?? accountRecord?.people ?? []).length > 0
-                                  ? ` • Transfer targets: ${(accountSummary?.people ?? accountRecord?.people ?? []).join(', ')}`
-                                  : ' • No transfer targets'}
-                              </>
-                            ) : (
-                              'Your Telnyx API key, approved test callers, and transfer numbers are saved securely on the server.'
-                            )}
+                    {/* Block A: Telnyx API Key Status + Independent Replace Key */}
+                    <div className="card-subtle" style={{ padding: '14px' }}>
+                      <div className="row-between">
+                        <div className="row-gap">
+                          <ShieldCheck size={18} style={{ color: 'var(--emerald)' }} />
+                          <div>
+                            <div style={{ fontWeight: 700, fontSize: 13.5 }}>Telnyx API Key Valid &amp; Connected</div>
+                            <div className="helper-text" style={{ marginTop: 2 }}>
+                              Connected{' '}
+                              {formatDateTimeHuman(accountSummary?.connected_at ?? accountRecord?.connected_at)}
+                            </div>
                           </div>
                         </div>
+                        {!showKeyEditor && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplaceKeyMsg(null);
+                              setShowKeyEditor(true);
+                            }}
+                            className="btn btn-secondary btn-sm"
+                          >
+                            <KeyRound size={14} />
+                            Replace API Key
+                          </button>
+                        )}
                       </div>
+
+                      {replaceKeyMsg && !showKeyEditor && (
+                        <div
+                          className={`alert ${replaceKeyMsg.isError ? 'alert-error' : 'alert-success'}`}
+                          style={{ marginTop: 10, marginBottom: 0 }}
+                        >
+                          <div className="alert-body">
+                            {replaceKeyMsg.isError ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
+                            <span>{replaceKeyMsg.text}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {showKeyEditor && (
+                        <form onSubmit={(e) => void replaceAccountApiKey(e)} style={{ marginTop: 12 }}>
+                          <label className="section-label" htmlFor="replace-api-key">
+                            New Telnyx API v2 Key
+                          </label>
+                          <div className="input-wrap" style={{ marginBottom: 8 }}>
+                            <input
+                              id="replace-api-key"
+                              type={showReplaceApiKey ? 'text' : 'password'}
+                              className="input mono"
+                              placeholder="KEY019..."
+                              value={replaceApiKeyInput}
+                              onChange={(e) => setReplaceApiKeyInput(e.target.value)}
+                              autoComplete="off"
+                            />
+                            <button
+                              type="button"
+                              className="input-eye-btn"
+                              onClick={() => setShowReplaceApiKey((v) => !v)}
+                              aria-label={showReplaceApiKey ? 'Hide key' : 'Show key'}
+                            >
+                              {showReplaceApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                            </button>
+                          </div>
+                          {replaceKeyMsg && (
+                            <div
+                              className={`alert ${replaceKeyMsg.isError ? 'alert-error' : 'alert-success'}`}
+                              style={{ marginBottom: 8 }}
+                            >
+                              <div className="alert-body">
+                                <AlertCircle size={15} />
+                                <span>{replaceKeyMsg.text}</span>
+                              </div>
+                            </div>
+                          )}
+                          <div className="row-gap">
+                            <button
+                              type="submit"
+                              disabled={busyGuid === 'replace-api-key'}
+                              className="btn btn-primary btn-sm"
+                            >
+                              {busyGuid === 'replace-api-key' ? 'Verifying...' : 'Save New API Key'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowKeyEditor(false);
+                                setReplaceApiKeyInput('');
+                                setReplaceKeyMsg(null);
+                              }}
+                              className="btn btn-ghost btn-sm"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                          <p className="helper-text">Your saved test callers and transfer people stay untouched.</p>
+                        </form>
+                      )}
                     </div>
 
-                    {/* Saved Masked Test Callers + Independent Add Form (No API Key Required) */}
+                    {/* Block B: Independent Approved Voice & WhatsApp Test Callers */}
                     <div className="card-subtle" style={{ padding: '14px' }}>
                       <div className="row-between" style={{ marginBottom: 8 }}>
                         <span className="section-label" style={{ margin: 0 }}>
@@ -1770,43 +1947,149 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="row-between card-subtle" style={{ padding: '12px 14px' }}>
-                      <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        Need to replace an expired Telnyx API key, change transfer numbers, or reset the full list?
+                    {/* Block C: Independent Transfer People */}
+                    <div className="card-subtle" style={{ padding: '14px' }}>
+                      <div className="row-between">
+                        <div>
+                          <div className="section-label" style={{ margin: 0 }}>
+                            Transfer People ({(accountSummary?.people ?? accountRecord?.people ?? []).length}/5)
+                          </div>
+                          <div className="helper-text" style={{ marginTop: 2 }}>
+                            {(accountSummary?.people ?? accountRecord?.people ?? []).length > 0
+                              ? `Active IDs: ${(accountSummary?.people ?? accountRecord?.people ?? []).join(', ')}`
+                              : 'No transfer numbers configured yet.'}
+                          </div>
+                        </div>
+                        {!showTransferEditor && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTransferSaveMsg(null);
+                              if (accountPeopleRows.length === 0) {
+                                const existingIds = accountSummary?.people ?? accountRecord?.people ?? [];
+                                setAccountPeopleRows(
+                                  existingIds.length > 0
+                                    ? existingIds.map((id) => ({ id, telephone: '' }))
+                                    : [{ id: 'owner', telephone: '' }],
+                                );
+                              }
+                              setShowTransferEditor(true);
+                            }}
+                            className="btn btn-secondary btn-sm"
+                          >
+                            <Users size={14} />
+                            Edit Transfer People
+                          </button>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountSaveMsg('');
-                          setShowKeyEditor(true);
-                        }}
-                        className="btn btn-secondary btn-sm"
-                      >
-                        <KeyRound size={14} />
-                        Replace API Key / Edit Transfers
-                      </button>
+
+                      {transferSaveMsg && !showTransferEditor && (
+                        <div
+                          className={`alert ${transferSaveMsg.isError ? 'alert-error' : 'alert-success'}`}
+                          style={{ marginTop: 10, marginBottom: 0 }}
+                        >
+                          <div className="alert-body">
+                            {transferSaveMsg.isError ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
+                            <span>{transferSaveMsg.text}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {showTransferEditor && (
+                        <form onSubmit={(e) => void saveTransferPeopleOnly(e)} style={{ marginTop: 12 }}>
+                          <div className="row-between" style={{ marginBottom: 8 }}>
+                            <span className="helper-text" style={{ margin: 0 }}>
+                              Enter the full list of transfer targets (leave empty to clear).
+                            </span>
+                            {accountPeopleRows.length < 5 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAccountPeopleRows((prev) => [...prev, { id: '', telephone: '' }])
+                                }
+                                className="btn btn-secondary btn-sm"
+                              >
+                                <Plus size={13} />
+                                Add Person
+                              </button>
+                            )}
+                          </div>
+                          <div className="stack-sm" style={{ marginBottom: 10 }}>
+                            {accountPeopleRows.map((row, idx) => (
+                              <div key={idx} className="person-row">
+                                <input
+                                  type="text"
+                                  className="input"
+                                  placeholder="ID (e.g. owner)"
+                                  value={row.id}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setAccountPeopleRows((prev) =>
+                                      prev.map((r, i) => (i === idx ? { ...r, id: val } : r)),
+                                    );
+                                  }}
+                                />
+                                <input
+                                  type="tel"
+                                  className="input mono"
+                                  placeholder="+14155550199"
+                                  value={row.telephone}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setAccountPeopleRows((prev) =>
+                                      prev.map((r, i) => (i === idx ? { ...r, telephone: val } : r)),
+                                    );
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-danger-outline btn-sm"
+                                  aria-label="Remove transfer person"
+                                  onClick={() =>
+                                    setAccountPeopleRows((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          {transferSaveMsg && (
+                            <div
+                              className={`alert ${transferSaveMsg.isError ? 'alert-error' : 'alert-success'}`}
+                              style={{ marginBottom: 8 }}
+                            >
+                              <div className="alert-body">
+                                <AlertCircle size={15} />
+                                <span>{transferSaveMsg.text}</span>
+                              </div>
+                            </div>
+                          )}
+                          <div className="row-gap">
+                            <button
+                              type="submit"
+                              disabled={busyGuid === 'save-transfers'}
+                              className="btn btn-primary btn-sm"
+                            >
+                              {busyGuid === 'save-transfers' ? 'Saving...' : 'Save Transfer People'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowTransferEditor(false);
+                                setTransferSaveMsg(null);
+                              }}
+                              className="btn btn-ghost btn-sm"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   </div>
                 ) : (
                   <form onSubmit={(e) => void saveConnectedAccount(e)}>
-                    {showKeyEditor && step1Done && !activePhoneKeyMissing && (
-                      <div className="row-between" style={{ marginBottom: 12 }}>
-                        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                          Update Telnyx Account Settings
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowKeyEditor(false);
-                            setAccountApiKey('');
-                            setAccountSaveMsg('');
-                          }}
-                          className="btn btn-ghost btn-sm"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    )}
 
                     <div className="field">
                       <label className="section-label" htmlFor="cust-api-key">
