@@ -191,6 +191,7 @@ export class CommunicationAssistantService {
     key_held: boolean;
     connected_at: string | null;
     people: string[];
+    masked_people: Array<{ id: string; masked: string }>;
     test_callers_count: number;
     masked_test_callers: string[];
   }> {
@@ -202,6 +203,7 @@ export class CommunicationAssistantService {
         key_held: false,
         connected_at: null,
         people: [],
+        masked_people: [],
         test_callers_count: 0,
         masked_test_callers: [],
       };
@@ -216,12 +218,28 @@ export class CommunicationAssistantService {
       }
     }
 
+    let maskedPeople: Array<{ id: string; masked: string }> = [];
+    if (acct.encrypted_people_json) {
+      try {
+        const peopleObj = JSON.parse(
+          decryptSecret(acct.encrypted_people_json, this.config.secretEncryptionKey),
+        ) as Record<string, string>;
+        maskedPeople = Object.entries(peopleObj).map(([id, tel]) => ({
+          id,
+          masked: this.maskPhoneNumber(tel),
+        }));
+      } catch {
+        maskedPeople = [];
+      }
+    }
+
     return {
       customer_guid: customerGuid,
       connected: true,
       key_held: true,
       connected_at: acct.connected_at,
       people: acct.people_ids,
+      masked_people: maskedPeople,
       test_callers_count: callers.length || acct.test_callers_count,
       masked_test_callers: callers.map((c) => this.maskPhoneNumber(c)),
     };
@@ -230,15 +248,7 @@ export class CommunicationAssistantService {
   async addAccountTestCallers(
     customerGuid: string,
     rawBody: unknown,
-  ): Promise<{
-    customer_guid: string;
-    connected: boolean;
-    key_held: boolean;
-    connected_at: string | null;
-    people: string[];
-    test_callers_count: number;
-    masked_test_callers: string[];
-  }> {
+  ): Promise<ReturnType<CommunicationAssistantService['getCustomerAccountSummary']>> {
     const bodyObj = rawBody && typeof rawBody === 'object' ? (rawBody as { test_callers?: unknown }) : {};
     if (!Array.isArray(bodyObj.test_callers) || bodyObj.test_callers.length === 0) {
       throw new AppProblemError('invalid-request', 'Provide at least 1 test caller number in +E.164 format.', 400);
@@ -331,15 +341,7 @@ export class CommunicationAssistantService {
   async updateConnectedAccountSettings(
     customerGuid: string,
     rawBody: unknown,
-  ): Promise<{
-    customer_guid: string;
-    connected: boolean;
-    key_held: boolean;
-    connected_at: string | null;
-    people: string[];
-    test_callers_count: number;
-    masked_test_callers: string[];
-  }> {
+  ): Promise<ReturnType<CommunicationAssistantService['getCustomerAccountSummary']>> {
     const acct = await this.store.getPhoneAccount(customerGuid);
     if (!acct || (!acct.key_held && !acct.connected_at)) {
       throw new AppProblemError('account-not-connected', 'Connect your Telnyx account first.', 409);
