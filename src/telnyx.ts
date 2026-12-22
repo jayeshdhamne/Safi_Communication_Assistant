@@ -109,7 +109,10 @@ export interface TelnyxClient {
     webhookUrl: string;
     text: string;
   }): Promise<{ messageId: string }>;
-  fetchRecentDetailCosts(apiKey: string): Promise<TelnyxDetailCostRecord[]>;
+  fetchRecentDetailCosts(
+    apiKey: string,
+    opts?: { pages?: number; pageSize?: number },
+  ): Promise<TelnyxDetailCostRecord[]>;
 }
 
 export interface TelnyxDetailCostRecord {
@@ -836,7 +839,10 @@ export class HttpTelnyxClient implements TelnyxClient {
     await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/hangup`, 'POST', {});
   }
 
-  async fetchRecentDetailCosts(apiKey: string): Promise<TelnyxDetailCostRecord[]> {
+  async fetchRecentDetailCosts(
+    apiKey: string,
+    opts?: { pages?: number; pageSize?: number },
+  ): Promise<TelnyxDetailCostRecord[]> {
     type RawDetailRow = {
       cost?: string | number | null;
       call_control_id?: string | null;
@@ -844,29 +850,35 @@ export class HttpTelnyxClient implements TelnyxClient {
       started_at?: string | null;
       created_at?: string | null;
     };
+    const maxPages = Math.min(20, Math.max(1, opts?.pages ?? 1));
+    const pageSize = Math.min(100, Math.max(1, opts?.pageSize ?? 50));
+
     const fetchKind = async (recordType: 'call-control' | 'ai-voice-assistant'): Promise<TelnyxDetailCostRecord[]> => {
-      const res = await this.telnyxRequest<{ data?: RawDetailRow[] }>(
-        apiKey,
-        `/detail_records?filter[record_type]=${recordType}&page[size]=50`,
-        'GET',
-      );
-      if (!res.ok || !Array.isArray(res.data?.data)) return [];
       const out: TelnyxDetailCostRecord[] = [];
-      for (const row of res.data.data) {
-        const costNum = Number(row.cost ?? 0);
-        if (!Number.isFinite(costNum) || costNum < 0) continue;
-        out.push({
-          recordType,
-          costUsd: costNum,
-          callControlId: typeof row.call_control_id === 'string' ? row.call_control_id : null,
-          telnyxSessionId: typeof row.telnyx_session_id === 'string' ? row.telnyx_session_id : null,
-          startedAt:
-            typeof row.started_at === 'string'
-              ? row.started_at
-              : typeof row.created_at === 'string'
-                ? row.created_at
-                : null,
-        });
+      for (let page = 1; page <= maxPages; page += 1) {
+        const res = await this.telnyxRequest<{ data?: RawDetailRow[] }>(
+          apiKey,
+          `/detail_records?filter[record_type]=${recordType}&page[number]=${page}&page[size]=${pageSize}`,
+          'GET',
+        );
+        if (!res.ok || !Array.isArray(res.data?.data) || res.data.data.length === 0) break;
+        for (const row of res.data.data) {
+          const costNum = Number(row.cost ?? 0);
+          if (!Number.isFinite(costNum) || costNum < 0) continue;
+          out.push({
+            recordType,
+            costUsd: costNum,
+            callControlId: typeof row.call_control_id === 'string' ? row.call_control_id : null,
+            telnyxSessionId: typeof row.telnyx_session_id === 'string' ? row.telnyx_session_id : null,
+            startedAt:
+              typeof row.started_at === 'string'
+                ? row.started_at
+                : typeof row.created_at === 'string'
+                  ? row.created_at
+                  : null,
+          });
+        }
+        if (res.data.data.length < pageSize) break;
       }
       return out;
     };

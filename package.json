@@ -15,6 +15,7 @@
     "start:gateway": "node dist/gateway-stub.js",
     "validate:specs": "tsx src/validate-specs.ts",
     "phone": "tsx src/cli/phone.ts",
+    "backfill:costs": "tsx src/cli/backfill-costs.ts",
     "test": "vitest run"
   },
   "dependencies": {
