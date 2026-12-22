@@ -171,8 +171,8 @@ const SETUP_STEP_LABELS: Record<string, string> = {
 
 const QUICK_PROMPTS = [
   'List my recent calls',
-  'Look up receptionist details (paste Instance ID first)',
-  'Propose a friendlier greeting for receptionist (paste Instance ID first)',
+  'Check receptionist (paste Instance ID)',
+  'Propose a greeting update (paste Instance ID)',
 ];
 
 class ApiHttpError extends Error {
@@ -332,6 +332,8 @@ function WorkshopChat(props: {
   onUnauthorized: () => void;
   onCopyPromptNotice: (msg: string) => void;
 }) {
+  const [chatPending, setChatPending] = useState<boolean>(false);
+
   const adapter: ChatModelAdapter = useMemo(
     () => ({
       async run({ messages }) {
@@ -343,6 +345,7 @@ function WorkshopChat(props: {
             .join('\n'),
         }));
 
+        setChatPending(true);
         try {
           const data = await apiJson<{ reply: string }>('/api/chat', props.token, {
             method: 'POST',
@@ -362,6 +365,8 @@ function WorkshopChat(props: {
           return {
             content: [{ type: 'text', text: `Error: ${message}` }],
           };
+        } finally {
+          setChatPending(false);
         }
       },
     }),
@@ -411,7 +416,7 @@ function WorkshopChat(props: {
 
       <AssistantRuntimeProvider runtime={runtime}>
         <ThreadPrimitive.Root className="aui-thread">
-          <ThreadPrimitive.Viewport className="aui-viewport">
+          <ThreadPrimitive.Viewport className={`aui-viewport ${chatPending ? 'is-thinking' : ''}`}>
             <ThreadPrimitive.Empty>
               <div className="aui-msg-assistant">
                 Hi! I&apos;m your Communication Assistant Workshop AI. Ask me to view your active receptionists, propose a greeting or business-knowledge update, request a test outbound call, or review recent calls. Any change I propose stays in Pending Approvals until you click Approve.
@@ -431,13 +436,25 @@ function WorkshopChat(props: {
                 ),
               }}
             />
+            {chatPending && (
+              <div className="aui-msg-thinking" aria-live="polite">
+                <span className="typing-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span>Workshop AI is thinking...</span>
+              </div>
+            )}
           </ThreadPrimitive.Viewport>
           <ComposerPrimitive.Root className="aui-composer">
             <ComposerPrimitive.Input
               placeholder="Ask the Workshop AI (never enter API keys here)..."
               className="aui-input"
             />
-            <ComposerPrimitive.Send className="aui-send">Send</ComposerPrimitive.Send>
+            <ComposerPrimitive.Send className="aui-send" disabled={chatPending}>
+              {chatPending ? 'Thinking...' : 'Send'}
+            </ComposerPrimitive.Send>
           </ComposerPrimitive.Root>
         </ThreadPrimitive.Root>
       </AssistantRuntimeProvider>
