@@ -45,6 +45,7 @@ import type {
   PhoneTemplate,
   ReceptionistRecord,
   ReceptionistTemplate,
+  StoredCallRecord,
   StoredPhoneAccount,
   StoredPhoneRecord,
   StoredReceptionist,
@@ -2234,7 +2235,7 @@ export class CommunicationAssistantService {
   }
 
   private sumCallCostFromDetailRecords(
-    call: CallRecord,
+    call: StoredCallRecord,
     records: TelnyxDetailCostRecord[],
     knownSessionId?: string,
   ): number {
@@ -2321,8 +2322,10 @@ export class CommunicationAssistantService {
           const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey);
           if (records.length === 0) continue;
           for (const call of groupCalls) {
+            const stored = await this.store.getCall(call.call_guid);
+            if (!stored) continue;
             const total = this.sumCallCostFromDetailRecords(
-              call,
+              stored,
               records,
               this.callGuidToSessionId.get(call.call_guid),
             );
@@ -2702,7 +2705,7 @@ export class CommunicationAssistantService {
       );
 
       if (costUsd === 0) {
-        this.scheduleDetailCostSync(rec.owner_guid, rec.phone_guid, existingCall.call_guid);
+        this.scheduleDetailCostSync(rec.owner_guid, rec.phone_guid ?? null, existingCall.call_guid);
       }
 
       return { accepted: true, action: 'ended', call_guid: existingCall.call_guid };
