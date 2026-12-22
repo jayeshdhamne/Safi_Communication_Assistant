@@ -109,6 +109,15 @@ export interface TelnyxClient {
     webhookUrl: string;
     text: string;
   }): Promise<{ messageId: string }>;
+  fetchRecentDetailCosts(apiKey: string): Promise<TelnyxDetailCostRecord[]>;
+}
+
+export interface TelnyxDetailCostRecord {
+  recordType: 'call-control' | 'ai-voice-assistant';
+  costUsd: number;
+  callControlId: string | null;
+  telnyxSessionId: string | null;
+  startedAt: string | null;
 }
 
 const VOICE_MAP: Record<string, string> = {
@@ -827,6 +836,48 @@ export class HttpTelnyxClient implements TelnyxClient {
     await this.telnyxFetch(apiKey, `/calls/${callControlId}/actions/hangup`, 'POST', {});
   }
 
+  async fetchRecentDetailCosts(apiKey: string): Promise<TelnyxDetailCostRecord[]> {
+    type RawDetailRow = {
+      cost?: string | number | null;
+      call_control_id?: string | null;
+      telnyx_session_id?: string | null;
+      started_at?: string | null;
+      created_at?: string | null;
+    };
+    const fetchKind = async (recordType: 'call-control' | 'ai-voice-assistant'): Promise<TelnyxDetailCostRecord[]> => {
+      const res = await this.telnyxRequest<{ data?: RawDetailRow[] }>(
+        apiKey,
+        `/detail_records?filter[record_type]=${recordType}&page[size]=50`,
+        'GET',
+      );
+      if (!res.ok || !Array.isArray(res.data?.data)) return [];
+      const out: TelnyxDetailCostRecord[] = [];
+      for (const row of res.data.data) {
+        const costNum = Number(row.cost ?? 0);
+        if (!Number.isFinite(costNum) || costNum < 0) continue;
+        out.push({
+          recordType,
+          costUsd: costNum,
+          callControlId: typeof row.call_control_id === 'string' ? row.call_control_id : null,
+          telnyxSessionId: typeof row.telnyx_session_id === 'string' ? row.telnyx_session_id : null,
+          startedAt:
+            typeof row.started_at === 'string'
+              ? row.started_at
+              : typeof row.created_at === 'string'
+                ? row.created_at
+                : null,
+        });
+      }
+      return out;
+    };
+
+    const [ccRows, aiRows] = await Promise.all([
+      fetchKind('call-control').catch(() => [] as TelnyxDetailCostRecord[]),
+      fetchKind('ai-voice-assistant').catch(() => [] as TelnyxDetailCostRecord[]),
+    ]);
+    return [...ccRows, ...aiRows];
+  }
+
   async transferCall(
     apiKey: string,
     callControlId: string,
@@ -855,6 +906,7 @@ export class MockTelnyxClient implements TelnyxClient {
   public readonly phoneAssignments: AssignNumberInput[] = [];
   public readonly outboundCalls: PlaceOutboundCallInput[] = [];
   public readonly actions: Array<{ type: string; callControlId: string; detail?: string }> = [];
+  public detailCostRecords: TelnyxDetailCostRecord[] = [];
   public readonly conversations = new Map<string, Array<{ role: 'user' | 'assistant'; text: string }>>();
   public readonly sentWhatsAppMessages: Array<{
     apiKey: string;
@@ -1082,6 +1134,10 @@ export class MockTelnyxClient implements TelnyxClient {
 
   async hangupCall(_apiKey: string, callControlId: string): Promise<void> {
     this.actions.push({ type: 'hangup', callControlId });
+  }
+
+  async fetchRecentDetailCosts(): Promise<TelnyxDetailCostRecord[]> {
+    return this.detailCostRecords;
   }
 
   async transferCall(

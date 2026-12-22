@@ -29,7 +29,7 @@ import {
   normalizePhoneNumber,
   verifyTelnyxSignature,
 } from './security.js';
-import type { TelnyxClient } from './telnyx.js';
+import type { TelnyxClient, TelnyxDetailCostRecord } from './telnyx.js';
 import type {
   AccountRecord,
   AccountSummary,
@@ -108,6 +108,8 @@ export function toPublicPhoneRecord(rec: StoredPhoneRecord, showNumber = true): 
 
 export class CommunicationAssistantService {
   private readonly activeMinuteTimers = new Map<string, NodeJS.Timeout>();
+  private readonly activeCostTimers = new Set<NodeJS.Timeout>();
+  private readonly callGuidToSessionId = new Map<string, string>();
   private readonly bridgedTransferParents = new Set<string>();
   private readonly transferredParents = new Set<string>();
   private readonly sessionToParentCall = new Map<
@@ -141,6 +143,10 @@ export class CommunicationAssistantService {
       clearTimeout(timer);
     }
     this.activeMinuteTimers.clear();
+    for (const timer of this.activeCostTimers) {
+      clearTimeout(timer);
+    }
+    this.activeCostTimers.clear();
   }
 
   async waitForPhoneSetup(phoneGuid: string): Promise<void> {
@@ -2227,9 +2233,115 @@ export class CommunicationAssistantService {
     );
   }
 
+  private sumCallCostFromDetailRecords(
+    call: CallRecord,
+    records: TelnyxDetailCostRecord[],
+    knownSessionId?: string,
+  ): number {
+    const matched = new Set<TelnyxDetailCostRecord>();
+    let sessionId = knownSessionId || null;
+
+    if (call.telnyx_call_control_id) {
+      for (const rec of records) {
+        if (rec.callControlId && rec.callControlId === call.telnyx_call_control_id) {
+          matched.add(rec);
+          if (!sessionId && rec.telnyxSessionId) {
+            sessionId = rec.telnyxSessionId;
+          }
+        }
+      }
+    }
+
+    if (sessionId) {
+      for (const rec of records) {
+        if (rec.telnyxSessionId === sessionId) {
+          matched.add(rec);
+        }
+      }
+    }
+
+    if (matched.size === 0) return 0;
+    let total = 0;
+    for (const rec of matched) {
+      total += rec.costUsd;
+    }
+    return Math.round(total * 10_000) / 10_000;
+  }
+
+  private scheduleDetailCostSync(ownerGuid: string, phoneGuid: string | null, callGuid: string): void {
+    const timer = setTimeout(() => {
+      this.activeCostTimers.delete(timer);
+      void (async () => {
+        try {
+          const call = await this.store.getCall(callGuid);
+          if (!call || call.cost_usd > 0) return;
+          const creds = await this.resolveOwnerTelephonyCredentials(ownerGuid, phoneGuid);
+          const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey);
+          if (records.length === 0) return;
+          const total = this.sumCallCostFromDetailRecords(call, records, this.callGuidToSessionId.get(callGuid));
+          if (total > 0) {
+            await this.store.updateCall({ callGuid, costUsd: total });
+          }
+        } catch {
+          // Best-effort billing sync; never fail background timer.
+        }
+      })();
+    }, 10_000);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.activeCostTimers.add(timer);
+  }
+
   async listCalls(ownerGuid: string, instanceGuid?: string, limit = 50, offset = 0): Promise<{ calls: CallRecord[]; total: number }> {
     if (instanceGuid) this.assertGuid(instanceGuid, 'instance_guid');
-    return this.store.listCalls(ownerGuid, instanceGuid, limit, offset);
+    const initial = await this.store.listCalls(ownerGuid, instanceGuid, limit, offset);
+    const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const zeroEnded = initial.calls.filter(
+      (c) => c.cost_usd === 0 && c.outcome !== 'in_progress' && Date.parse(c.started_at) >= cutoffMs,
+    );
+    if (zeroEnded.length === 0) return initial;
+
+    try {
+      const recs = await this.store.listReceptionists(ownerGuid);
+      const recByInstance = new Map(recs.map((r) => [r.instance_guid, r]));
+      const byPhone = new Map<string, CallRecord[]>();
+      for (const call of zeroEnded) {
+        const key = recByInstance.get(call.instance_guid)?.phone_guid ?? 'legacy';
+        const arr = byPhone.get(key) ?? [];
+        arr.push(call);
+        byPhone.set(key, arr);
+      }
+
+      let updatedAny = false;
+      for (const [phoneKey, groupCalls] of byPhone.entries()) {
+        try {
+          const creds = await this.resolveOwnerTelephonyCredentials(
+            ownerGuid,
+            phoneKey === 'legacy' ? null : phoneKey,
+          );
+          const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey);
+          if (records.length === 0) continue;
+          for (const call of groupCalls) {
+            const total = this.sumCallCostFromDetailRecords(
+              call,
+              records,
+              this.callGuidToSessionId.get(call.call_guid),
+            );
+            if (total > 0) {
+              await this.store.updateCall({ callGuid: call.call_guid, costUsd: total });
+              updatedAny = true;
+            }
+          }
+        } catch {
+          // Account key disconnected or unreachable; skip group cleanly.
+        }
+      }
+      if (updatedAny) {
+        return this.store.listCalls(ownerGuid, instanceGuid, limit, offset);
+      }
+    } catch {
+      // Never fail listCalls if billing sync fails.
+    }
+    return initial;
   }
 
   async getCall(ownerGuid: string, callGuid: string): Promise<CallRecord> {
@@ -2435,6 +2547,7 @@ export class CommunicationAssistantService {
 
       if (callControlId) {
         if (callSessionId) {
+          this.callGuidToSessionId.set(callGuid, callSessionId);
           this.sessionToParentCall.set(callSessionId, {
             parentCcid: callControlId,
             callGuid,
@@ -2587,6 +2700,10 @@ export class CommunicationAssistantService {
           },
         }),
       );
+
+      if (costUsd === 0) {
+        this.scheduleDetailCostSync(rec.owner_guid, rec.phone_guid, existingCall.call_guid);
+      }
 
       return { accepted: true, action: 'ended', call_guid: existingCall.call_guid };
     }

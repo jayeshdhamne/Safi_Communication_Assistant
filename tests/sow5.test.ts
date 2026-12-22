@@ -678,6 +678,54 @@ describe('SOW 00/14/01 The Phone and Chatter automated verification', () => {
       ),
     ).toBe(true);
 
+    // Hang up Leg A and verify Telnyx Detail Records (call-control + ai-voice-assistant STT/TTS/LLM) sum into cost_usd
+    const legAHangupPayload = {
+      data: {
+        event_type: 'call.hangup',
+        id: 'evt-marigold-lega-end',
+        payload: {
+          call_control_id: 'ccid-marigold-1',
+          call_session_id: 'sess-marigold-1',
+          duration_seconds: 65,
+        },
+      },
+    };
+    const rawLegA = Buffer.from(JSON.stringify(legAHangupPayload), 'utf8');
+    const tsLegA = String(Math.floor(Date.now() / 1000));
+    const sigLegA = signTelnyxWebhook(rawLegA, keyMarigold.privateKey, tsLegA);
+    const legARes = await fetch(`${baseUrl}/v1/webhooks/telnyx/calls`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'telnyx-signature-ed25519': sigLegA,
+        'telnyx-timestamp': tsLegA,
+      },
+      body: rawLegA,
+    });
+    expect(legARes.status).toBe(200);
+
+    telnyxMock.detailCostRecords = [
+      {
+        recordType: 'ai-voice-assistant',
+        costUsd: 0.1,
+        callControlId: 'ccid-marigold-1',
+        telnyxSessionId: 'sess-marigold-1',
+        startedAt: new Date().toISOString(),
+      },
+      {
+        recordType: 'call-control',
+        costUsd: 0.004,
+        callControlId: null,
+        telnyxSessionId: 'sess-marigold-1',
+        startedAt: new Date().toISOString(),
+      },
+    ];
+    const callsAfterHangup = (await (
+      await fetch(`${baseUrl}/v1/calls`, { headers: { Authorization: `Bearer ${CUST_MARIGOLD}` } })
+    ).json()) as { calls: Array<{ call_guid: string; cost_usd: number }> };
+    expect(callsAfterHangup.calls[0].cost_usd).toBe(0.104);
+    telnyxMock.detailCostRecords = [];
+
     // Propose & approve a change on Marigold's receptionist -> updates Phone's receptionist_guid + Calnode event
     const proposeRes = await fetch(`${baseUrl}/v1/receptionists/${phoneAfterCall.receptionist_guid}/changes`, {
       method: 'POST',
