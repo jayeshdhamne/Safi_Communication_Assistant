@@ -2269,7 +2269,8 @@ export class CommunicationAssistantService {
     return Math.round(total * 10_000) / 10_000;
   }
 
-  private scheduleDetailCostSync(ownerGuid: string, phoneGuid: string | null, callGuid: string): void {
+  private scheduleDetailCostSync(ownerGuid: string, phoneGuid: string | null, callGuid: string, attempt = 1): void {
+    const delayMs = attempt === 1 ? 10_000 : 25_000;
     const timer = setTimeout(() => {
       this.activeCostTimers.delete(timer);
       void (async () => {
@@ -2277,68 +2278,92 @@ export class CommunicationAssistantService {
           const call = await this.store.getCall(callGuid);
           if (!call || call.cost_usd > 0) return;
           const creds = await this.resolveOwnerTelephonyCredentials(ownerGuid, phoneGuid);
-          const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey);
-          if (records.length === 0) return;
-          const total = this.sumCallCostFromDetailRecords(call, records, this.callGuidToSessionId.get(callGuid));
+          const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey, { pages: 1, pageSize: 50 });
+          const total = records.length
+            ? this.sumCallCostFromDetailRecords(call, records, this.callGuidToSessionId.get(callGuid))
+            : 0;
           if (total > 0) {
             await this.store.updateCall({ callGuid, costUsd: total });
+          } else if (attempt === 1) {
+            this.scheduleDetailCostSync(ownerGuid, phoneGuid, callGuid, 2);
           }
         } catch {
           // Best-effort billing sync; never fail background timer.
         }
       })();
-    }, 10_000);
+    }, delayMs);
     if (typeof timer.unref === 'function') timer.unref();
     this.activeCostTimers.add(timer);
+  }
+
+  async syncOwnerCallCosts(
+    ownerGuid: string,
+    targetCalls: CallRecord[],
+    opts?: { pages?: number; pageSize?: number },
+  ): Promise<number> {
+    if (targetCalls.length === 0) return 0;
+    const recs = await this.store.listReceptionists(ownerGuid);
+    const recByInstance = new Map(recs.map((r) => [r.instance_guid, r]));
+    const byPhone = new Map<string, CallRecord[]>();
+    for (const call of targetCalls) {
+      const key = recByInstance.get(call.instance_guid)?.phone_guid ?? 'legacy';
+      const arr = byPhone.get(key) ?? [];
+      arr.push(call);
+      byPhone.set(key, arr);
+    }
+
+    let updatedCount = 0;
+    for (const [phoneKey, groupCalls] of byPhone.entries()) {
+      try {
+        const creds = await this.resolveOwnerTelephonyCredentials(
+          ownerGuid,
+          phoneKey === 'legacy' ? null : phoneKey,
+        );
+        const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey, opts);
+        if (records.length === 0) continue;
+        for (const call of groupCalls) {
+          const stored = await this.store.getCall(call.call_guid);
+          if (!stored) continue;
+          const total = this.sumCallCostFromDetailRecords(
+            stored,
+            records,
+            this.callGuidToSessionId.get(call.call_guid),
+          );
+          if (total > 0) {
+            await this.store.updateCall({ callGuid: call.call_guid, costUsd: total });
+            updatedCount += 1;
+          }
+        }
+      } catch {
+        // Account key disconnected or unreachable; skip group cleanly.
+      }
+    }
+    return updatedCount;
+  }
+
+  async backfillZeroCostsForOwner(ownerGuid: string): Promise<number> {
+    const { calls } = await this.store.listCalls(ownerGuid, undefined, 200, 0);
+    const zeroEnded = calls.filter((c) => c.cost_usd === 0 && c.outcome !== 'in_progress' && c.duration_seconds > 0);
+    return this.syncOwnerCallCosts(ownerGuid, zeroEnded, { pages: 10, pageSize: 100 });
   }
 
   async listCalls(ownerGuid: string, instanceGuid?: string, limit = 50, offset = 0): Promise<{ calls: CallRecord[]; total: number }> {
     if (instanceGuid) this.assertGuid(instanceGuid, 'instance_guid');
     const initial = await this.store.listCalls(ownerGuid, instanceGuid, limit, offset);
-    const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    const zeroEnded = initial.calls.filter(
-      (c) => c.cost_usd === 0 && c.outcome !== 'in_progress' && Date.parse(c.started_at) >= cutoffMs,
+    // Only check brand-new ended calls (< 3 min old) inline so normal Calls page loads stay instant (< 10ms)
+    const recentCutoffMs = Date.now() - 3 * 60 * 1000;
+    const recentZero = initial.calls.filter(
+      (c) =>
+        c.cost_usd === 0 &&
+        c.outcome !== 'in_progress' &&
+        c.duration_seconds > 0 &&
+        Date.parse(c.started_at) >= recentCutoffMs,
     );
-    if (zeroEnded.length === 0) return initial;
+    if (recentZero.length === 0) return initial;
 
     try {
-      const recs = await this.store.listReceptionists(ownerGuid);
-      const recByInstance = new Map(recs.map((r) => [r.instance_guid, r]));
-      const byPhone = new Map<string, CallRecord[]>();
-      for (const call of zeroEnded) {
-        const key = recByInstance.get(call.instance_guid)?.phone_guid ?? 'legacy';
-        const arr = byPhone.get(key) ?? [];
-        arr.push(call);
-        byPhone.set(key, arr);
-      }
-
-      let updatedAny = false;
-      for (const [phoneKey, groupCalls] of byPhone.entries()) {
-        try {
-          const creds = await this.resolveOwnerTelephonyCredentials(
-            ownerGuid,
-            phoneKey === 'legacy' ? null : phoneKey,
-          );
-          const records = await this.telnyx.fetchRecentDetailCosts(creds.apiKey);
-          if (records.length === 0) continue;
-          for (const call of groupCalls) {
-            const stored = await this.store.getCall(call.call_guid);
-            if (!stored) continue;
-            const total = this.sumCallCostFromDetailRecords(
-              stored,
-              records,
-              this.callGuidToSessionId.get(call.call_guid),
-            );
-            if (total > 0) {
-              await this.store.updateCall({ callGuid: call.call_guid, costUsd: total });
-              updatedAny = true;
-            }
-          }
-        } catch {
-          // Account key disconnected or unreachable; skip group cleanly.
-        }
-      }
-      if (updatedAny) {
+      const updated = await this.syncOwnerCallCosts(ownerGuid, recentZero, { pages: 1, pageSize: 50 });
+      if (updated > 0) {
         return this.store.listCalls(ownerGuid, instanceGuid, limit, offset);
       }
     } catch {
